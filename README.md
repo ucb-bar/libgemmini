@@ -3,7 +3,7 @@ MxGemmini Spike Model
 
 libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructions, with an optional cycle-level timing model of the accelerator and its memory system.
 
-**Configs.** One library per mesh size; a config's formats and units are selected at run time with `GEMMINI_CONFIG=fp8+fp4+fp6+lut+vpu` (default: all), and using a disabled one stops with an error.
+**Configs.** Each RTL config in `chipyard/GemminiConfigs.scala` (gemmini) has a file `configs/<config>.yaml` with its mesh size, formats and units, per-row mesh precision and timing parameters. Select it with `GEMMINI_CONFIG=<config>` (default: `MxGemminiRocketConfig`) and the `--extension` for its mesh: `gemmini` (16×16), `gemmini_dim8`, `gemmini_dim32` or `gemmini_bf16_dim{8,16,32}`.
 
 | Feature | Enables |
 |---|---|
@@ -13,28 +13,42 @@ libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructi
 | `lut` | quad-rate FP6 / FP8 through the QuantLut (`MX_LOAD_LUT`) |
 | `vpu` | `VPU_EXEC` and `SPAD_REQUANT` |
 
-*Each feature matches the RTL config's formats, QuantLut and VPU.*
+*Values of the `features` list; an instruction that needs a missing feature stops with an error.*
+
+```yaml
+# MxE4M3OnlyGemminiRocketConfig (mx.mxE4M3Only, 128-bit system bus)
+dim: 16
+features: [fp8, lut, vpu]
+mesh_precision:                # per mesh row: product / accumulator float eXmY
+  - {rows: 0-7,   prod: e4m3, acc: e4m4}
+  - {rows: 8-9,   prod: e4m3, acc: e4m5}
+  - {rows: 10-14, prod: e4m3, acc: e4m6}
+  - {rows: 15,    prod: e4m3, acc: e8m7}
+perf:                          # config/perf_config.h parameters
+  mem.bus_bytes: 16
+```
 
 **Features**
-- Precision: `GEMMINI_PARAMS=<gemmini_params_*.h>` takes a config's per-mesh-row precision from its generated header.
+- Precision: `mesh_precision` sets each mesh row's product and accumulator format, as `ConfigsMx.scala` does.
 - Modes: `GEMMINI_MODE=func` (default) runs the math only, `perf` the timing only, `both` the two together.
 - Timing: `fence` and `rdcycle` see modelled cycles, so a kernel's own cycle counts are the model's.
-- Parameters: hardware configuration in `config/perf_config.h`, measured latencies in `config/perf_measured.h`.
-- Overrides: `GEMMINI_PERF_SET="rs.ex_entries=8,mem.dram_latency=30"`, and `GEMMINI_PERF_DUMP_CONFIG=1` prints the result.
+- Parameters: hardware configuration in `config/perf_config.h`, measured latencies in `config/perf_measured.h`; a config's `perf` section sets any of them.
+- Overrides: `GEMMINI_CONFIG=<path>.yaml` loads any file, `GEMMINI_PERF_SET="rs.ex_entries=8,mem.dram_latency=30"` changes parameters, and `GEMMINI_PERF_DUMP_CONFIG=1` prints the result.
 
-**Examples** (`chipyard/GemminiConfigs.scala` in gemmini)
+**Examples** (`configs/`)
 
-| RTL config | Spike |
+| `GEMMINI_CONFIG` | `--extension` |
 |---|---|
-| `MxGemminiRocketConfig` | `--extension=gemmini` |
-| `MxNoLutGemminiRocketConfig` | `GEMMINI_CONFIG=fp8+fp4+fp6+vpu`, `--extension=gemmini` |
-| `MxE4M3OnlyGemminiRocketConfig` | `GEMMINI_CONFIG=fp8+lut+vpu GEMMINI_PERF_SET=mem.bus_bytes=16`, `--extension=gemmini` |
-| `MxDim32AllGemminiRocketConfig` | `GEMMINI_PERF_SET=mem.bus_bytes=16`, `--extension=gemmini_dim32` |
-| `BF16Dim16GemminiRocketConfig` | `--extension=gemmini_bf16_dim16` |
+| `MxGemminiRocketConfig` | `gemmini` |
+| `MxNoLutGemminiRocketConfig` | `gemmini` |
+| `MxE4M3OnlyGemminiRocketConfig` | `gemmini` |
+| `MxDim32AllGemminiRocketConfig` | `gemmini_dim32` |
+| `MxE4M3Fp4E3M2LutBf16Dim32GemminiBoomBw2IF128Config` | `gemmini_dim32` |
+| `BF16Dim16GemminiRocketConfig` | `gemmini_bf16_dim16` |
 
 ```shell
 make && make install
-GEMMINI_MODE=both spike --extension=gemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
+GEMMINI_CONFIG=MxE4M3OnlyGemminiRocketConfig GEMMINI_MODE=both spike --extension=gemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
 ```
 
 Gemmini Spike ISA Functional Model Extensions

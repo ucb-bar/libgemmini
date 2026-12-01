@@ -1,0 +1,4 @@
+# BF16Dim16GemminiRocketConfig (GemminiBF16Dim16BaselineConfig, --extension=gemmini_bf16_dim16)
+dim: 16
+mesh_precision:                # per mesh row: product / accumulator float eXmY
+  - {rows: 0-15,  prod: e8m7, acc: e8m7}

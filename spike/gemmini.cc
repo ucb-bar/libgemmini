@@ -162,41 +162,25 @@ void gemmini_state_t::reset()
   printf("    dim = %u\n", DIM);
 }
 
-// per-row mesh precision from the generated gemmini_params.h
-static void load_mesh_precision(int prod[][2], int acc[][2]) {
-  default_mesh_precision(prod, acc);
-  const char *path = getenv("GEMMINI_PARAMS");
-  if (!path || !*path) return;
-  FILE *f = fopen(path, "r");
-  if (!f) { fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s: cannot open\n", path); exit(1); }
-  char line[4096];
-  int found = 0;
-  while (fgets(line, sizeof line, f)) {
-    int dim;
-    if (sscanf(line, "#define DIM %d", &dim) == 1 && dim != DIM) {
-      fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s is DIM %d, this extension is DIM %d\n", path, dim, DIM); exit(1);
-    }
-    const bool p = !strncmp(line, "#define MESH_PROD_PRECISION ", 28), a = !strncmp(line, "#define MESH_ACC_PRECISION ", 27);
-    if (!p && !a) continue;
-    int (*t)[2] = p ? prod : acc, n = 0;
-    for (char *c = line + 27; *c && n < 2 * DIM;)
-      if (isdigit(*c)) { t[n / 2][n % 2] = (int)strtol(c, &c, 10); n++; } else c++;
-    if (n != 2 * DIM) { fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s: MESH precision needs %d rows\n", path, DIM); exit(1); }
-    found++;
-  }
-  fclose(f);
-  if (found != 2) { fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s: no MESH_PROD/ACC_PRECISION\n", path); exit(1); }
-}
-
 void gemmini_t::reset() {
   gemmini_state.reset();
   perf.reset();
-  features = gemmini_features_t::from_env();
-  load_mesh_precision(mesh_prod, mesh_acc);
+  cfg = gemmini_config_t::get();
+  if (cfg.dim && cfg.dim != DIM) {
+    fprintf(stderr, "gemmini: config %s is dim %d, this extension is DIM %d\n", cfg.name.c_str(), cfg.dim, DIM); exit(1);
+  }
+  if (!cfg.precision.empty() && (int)cfg.precision.size() != DIM) {
+    fprintf(stderr, "gemmini: config %s: mesh_precision needs %d rows\n", cfg.name.c_str(), DIM); exit(1);
+  }
+  default_mesh_precision(mesh_prod, mesh_acc);
+  for (size_t r = 0; r < cfg.precision.size(); r++) {
+    mesh_prod[r][0] = cfg.precision[r][0]; mesh_prod[r][1] = cfg.precision[r][1];
+    mesh_acc[r][0] = cfg.precision[r][2]; mesh_acc[r][1] = cfg.precision[r][3];
+  }
 }
 
 void gemmini_t::require(bool feature, const char *what) {
-  if (!feature) { fprintf(stderr, "gemmini: %s is not enabled in GEMMINI_CONFIG\n", what); exit(1); }
+  if (!feature) { fprintf(stderr, "gemmini: %s is not in config %s\n", what, cfg.name.c_str()); exit(1); }
 }
 
 // operand formats of the MX matmul about to run
@@ -204,11 +188,11 @@ void gemmini_t::require_formats() {
   const auto &st = gemmini_state;
   for (int w = 0; w < 2; w++) {
     const uint8_t f = w ? st.mx_wgt_fmt : st.mx_act_fmt, fp6d = w ? st.mx_wgt_fp6d : st.mx_act_fp6d;
-    if (f == 0) require(fp6d ? features.fp6 : features.fp8, fp6d ? "FP6" : "FP8");
-    if (f == 1) require(features.fp6, "FP6");
-    if (f == 2) require(features.fp4, "FP4");
+    if (f == 0) require(fp6d ? cfg.fp6 : cfg.fp8, fp6d ? "FP6" : "FP8");
+    if (f == 1) require(cfg.fp6, "FP6");
+    if (f == 2) require(cfg.fp4, "FP4");
   }
-  if (st.kmix_fp6 || st.akmix_fp6) require(features.fp6, "FP6");
+  if (st.kmix_fp6 || st.akmix_fp6) require(cfg.fp6, "FP6");
 }
 
 template <class T>
@@ -608,8 +592,8 @@ void gemmini_t::config(reg_t rs1, reg_t rs2) {
       gemmini_state.mx_out_fmt = (rs1 >> 14) & 0x3;
       const bool fp6 = gemmini_state.mx_act_fp6d || gemmini_state.mx_wgt_fp6d || gemmini_state.mx_act_fmt == 1 ||
                        gemmini_state.mx_wgt_fmt == 1 || gemmini_state.mx_out_fmt == 1;
-      if (fp6) require(features.fp6, "FP6");
-      if (fp6 && ul) require(features.lut, "LUT (quad-rate) FP6");
+      if (fp6) require(cfg.fp6, "FP6");
+      if (fp6 && ul) require(cfg.lut, "LUT (quad-rate) FP6");
     }
 
     assert(!(new_mode == gemmini_state_t::OS && !new_a_transpose && new_b_transpose) && !(new_mode == gemmini_state_t::WS && new_a_transpose && new_b_transpose));
@@ -2786,8 +2770,8 @@ reg_t gemmini_t::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
   const auto &st = gemmini_state;
   if (insn.funct == loop_ws_funct && (((xs2 >> 9) & 1) || st.kmix || st.akmix || st.mx_scales_used || st.loop_ws_A_sc))
     require_formats();
-  if (insn.funct == mx_load_lut_funct || insn.funct == loop_ws_config_luts_funct) require(features.lut, "LUT");
-  if (insn.funct == vpu_exec_funct || insn.funct == spad_requant_funct) require(features.vpu, "VPU");
+  if (insn.funct == mx_load_lut_funct || insn.funct == loop_ws_config_luts_funct) require(cfg.lut, "LUT");
+  if (insn.funct == vpu_exec_funct || insn.funct == spad_requant_funct) require(cfg.vpu, "VPU");
   if (perf.on_cmd(p, insn.funct, xs1, xs2)) return 0;   // perf mode: timed, data work skipped (gemmini_perf.cc)
   if (gemmini_state.op_in_progress)
     counter_increment_random();

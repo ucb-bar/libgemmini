@@ -2,7 +2,7 @@
 #define GPERF_CONFIG_H
 
 // Timing-model hardware configuration (defaults: MxGemminiRocketConfig); measured latencies are in perf_measured.h.
-// Adjusted by GEMMINI_CONFIG and DIM, then GEMMINI_PERF_SET="sec.name=v,..."; [auto] = 0 is derived from DIM.
+// Adjusted by DIM and the GEMMINI_CONFIG file, then GEMMINI_PERF_SET="sec.name=v,..."; [auto] = 0 is derived from DIM.
 
 #include <cstdio>
 #include <string>
@@ -88,7 +88,7 @@ struct config_t {
 #define GPERF_FIELD(sec, name, def, doc) double sec##_##name = def;
   GPERF_PARAMS(GPERF_FIELD)
 #undef GPERF_FIELD
-  std::string name = "default";       // GEMMINI_CONFIG
+  std::string name = "default";       // config name
   std::vector<std::string> derived;   // [auto] parameters finalize() filled in
 
   static config_t from_env();          // GEMMINI_CONFIG, GEMMINI_PERF_SET, GEMMINI_PERF_DUMP_CONFIG

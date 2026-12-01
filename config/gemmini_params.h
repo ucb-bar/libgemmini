@@ -137,7 +137,7 @@ typedef uint32_t acc_scale_t_bits;
 
 #define HAS_FIRST_LAYER_OPTIMIZATIONS
 
-// Per mesh row {exp, frac} of the product / accumulator (ConfigsMx.scala); GEMMINI_PARAMS overrides it at run time.
+// Per mesh row {exp, frac} of the product / accumulator (ConfigsMx.scala); a GEMMINI_CONFIG file overrides it.
 static inline void default_mesh_precision(int prod[][2], int acc[][2]) {
   for (int r = 0; r < DIM; r++) {
 #ifdef GEMMINI_BF16

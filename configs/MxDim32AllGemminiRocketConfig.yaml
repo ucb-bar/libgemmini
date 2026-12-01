@@ -1,0 +1,10 @@
+# MxDim32AllGemminiRocketConfig (mx.mxDim32All, 128-bit system bus)
+dim: 32
+features: [fp8, fp4, fp6, lut, vpu]
+mesh_precision:                # per mesh row: product / accumulator float eXmY
+  - {rows: 0-7,   prod: e4m3, acc: e4m4}
+  - {rows: 8-9,   prod: e4m3, acc: e4m5}
+  - {rows: 10-14, prod: e4m3, acc: e4m6}
+  - {rows: 15-31, prod: e4m3, acc: e8m7}
+perf:                          # config/perf_config.h parameters
+  mem.bus_bytes: 16

@@ -1,0 +1,8 @@
+# MxE4M3Fp4E3M2LutBf16Dim32GemminiBoomBw2IF128Config (mx.e4m3Fp4E3M2LutBf16Dim32IF128MxFPConfig, BF16 PEs; host and memory modelled as Rocket)
+dim: 32
+features: [fp8, fp4, fp6, lut, vpu]
+mesh_precision:                # per mesh row: product / accumulator float eXmY
+  - {rows: 0-31,  prod: e8m7, acc: e8m7}
+perf:                          # config/perf_config.h parameters
+  acc.banks: 2
+  dma.max_in_flight: 128

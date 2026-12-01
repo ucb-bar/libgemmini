@@ -5,7 +5,7 @@
 #include <cstring>
 
 #include "perf_config.h"
-#include "gemmini_features.h"
+#include "gemmini_config.h"
 
 namespace gperf {
 
@@ -47,10 +47,12 @@ void config_t::dump(FILE *f) const {
 
 config_t config_t::from_env() {
   config_t c;
-  const gemmini_features_t f = gemmini_features_t::from_env();
-  if (const char *e = getenv("GEMMINI_CONFIG")) if (*e) c.name = e;
+  const gemmini_config_t &f = gemmini_config_t::get();
+  c.name = f.name;
   if (!f.vpu) { c.vpu_units = 0; c.rs_ld_entries = 8; }   // ConfigsMx.scala vpu()
   if (c.mesh_dim != 16) c.acc_banks = 1;                   // ConfigsMx.scala mesh()
+  for (const auto &[k, v] : f.perf)
+    if (!c.set(k, v)) { fprintf(stderr, "gemmini perf: config %s: unknown parameter '%s'\n", f.name.c_str(), k.c_str()); abort(); }
 
   if (const char *s = getenv("GEMMINI_PERF_SET")) {
     std::string all(s);

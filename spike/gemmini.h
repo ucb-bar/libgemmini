@@ -7,7 +7,7 @@
 #include <limits>
 #include "gemmini_params.h"
 #include "isa.h"
-#include "gemmini_features.h"
+#include "gemmini_config.h"
 #include "gemmini_perf.h"
 
 typedef acc_t output_t; // Systolic array output datatype (coming down from PEs, moving into accumulator)
@@ -240,7 +240,7 @@ public:
 private:
   gemmini_state_t gemmini_state;
   gemmini_perf_t perf;   // timing model (gemmini_perf.h); mode from $GEMMINI_MODE
-  gemmini_features_t features;
+  gemmini_config_t cfg;
   int mesh_prod[DIM][2], mesh_acc[DIM][2];   // per mesh row {exp, frac}
   void require(bool feature, const char *what);
   void require_formats();
