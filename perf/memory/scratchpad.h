@@ -5,18 +5,14 @@
 #include <deque>
 #include <string>
 
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/event_queue.h"
 #include "../sim/port.h"
 #include "../sim/types.h"
 
 namespace gperf {
 
-// Scratchpad banking (Scratchpad.scala). Each bank has one read port and one write port (sp_singleported =
-// false); one DIM-byte row per cycle each. Requesters arbitrate with the RTL's fixed priorities:
-//   write: VPU > ex > mvin > zero-writer > requant > SPAD_REQUANT   (Scratchpad.scala:979-1060)
-//   read:  VPU > mesh (ex) > store (mvout from spad) > SPAD_REQUANT
-// Two mesh operands in the same bank therefore serialise, and a VPU stream stalls the mesh on its banks.
+// Scratchpad banks: one read + one write port, a row per cycle; write VPU > ex > mvin > zero > requant > SPAD_REQUANT, read VPU > mesh > store > SPAD_REQUANT.
 enum spad_prio_t { SP_VPU = 0, SP_EX = 1, SP_MVIN = 2, SP_ZERO = 3, SP_STORE = 3, SP_REQUANT = 4, SP_SREQ = 5 };
 
 class scratchpad_t {

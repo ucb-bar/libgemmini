@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <deque>
 
-#include "../params/config.h"
+#include "perf_config.h"
 #include "dma.h"
 #include "../sim/event_queue.h"
 #include "../control/reservation_station.h"
@@ -13,9 +13,7 @@
 
 namespace gperf {
 
-// LoadController.scala: mvin. Issued commands wait in a ld.queue_length queue; up to ld.cmds_in_flight run at
-// once, each streaming its rows through the shared DMA reader. A zero mvin (DRAM address 0) writes zeros
-// through the bank write port. The RS entry completes ld.completion_lag after the last row is written.
+// LoadController (mvin): queued commands stream rows through the DMA reader; a DRAM address of 0 writes zeros.
 class load_unit_t {
 public:
   load_unit_t(const config_t &c, event_queue_t &eq, dma_reader_t &dma, scratchpad_t &sp, reservation_station_t &rs);

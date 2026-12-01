@@ -13,10 +13,6 @@ scale_loader_t::scale_loader_t(const config_t &c, event_queue_t &eq, memory_syst
       row_bubble_((cycle_t)c.scale_row_bubble) {}
 
 void scale_loader_t::submit(const load_t &l) {
-  if (getenv("GEMMINI_PERF_DEBUG"))
-    fprintf(stderr, "scale load @%lld addr=%llx len=%u rows=%u pitch=%llu sel=%d half=%d gated=%d\n",
-            (long long)eq_.now(), (unsigned long long)l.addr, l.len, l.rows, (unsigned long long)l.pitch, l.sel,
-            l.half, (int)l.gated);
   queue_.push_back(l);
   if (!l.gated) pending_[l.sel * 2 + l.half]++;   // an ungated load counts as pending from the moment it is queued
   try_start();

@@ -12,16 +12,14 @@
 #define ADDR_LEN 32
 #define BANK_NUM 4
 #if GEMMINI_DIM <= 8
-// DIM=8 (and DIM=4: 128 KB of 4-B rows) test-side BANK_ROWS = 65536/DIM = 8192, so b_base = BANK_NUM*BANK_ROWS = 32768 -- the model
-// scratchpad (sized BANK_NUM*BANK_ROWS/DIM matrices) must be at least that big.
+// DIM <= 8: the tests place b_base at BANK_NUM*BANK_ROWS = 32768, so the scratchpad must be at least that big.
 #define BANK_ROWS 8192
 #else
 #define BANK_ROWS 4096
 #endif
 #define MAX_BYTES 64
 #ifdef GEMMINI_BF16
-// Plain BF16 Gemmini (BF16Dim*BaselineConfig, gemmini_params_bf16_dim*_vpu.h): 256 KB spad, 64 KB FP32 accumulator.
-// The model holds elements as float values that are exactly BF16 and stores them as BF16 bits (elem_dram_t) in DRAM.
+// Plain BF16 Gemmini: 256 KB spad, 64 KB FP32 acc; elements are BF16-exact floats, stored as BF16 bits in DRAM.
 #define ACC_ROWS ((64 * 1024) / (DIM * 4))
 #define MAX_BLOCK_LEN (MAX_BYTES/(DIM*2))
 #define MAX_BLOCK_LEN_ACC (MAX_BYTES/(DIM*4))
@@ -50,22 +48,12 @@ typedef float scale_acc_t;
 typedef uint32_t scale_acc_t_bits;
 #else
 #define ACC_ROWS 1024
-#ifdef GEMMINI_E4M3_NATIVE_QUAD
-// native E4M3 quad (MxDim32E4M3Quad): one spad element = one 16-bit lane = two E4M3 codes (64-B rows)
-#define MAX_BLOCK_LEN (MAX_BYTES/(DIM*2))
-#define MAX_BLOCK_LEN_ACC (MAX_BYTES/(DIM*4))
-
-typedef int16_t elem_t;
-static const elem_t elem_t_max = 32767;
-static const elem_t elem_t_min = -32768;
-#else
 #define MAX_BLOCK_LEN (MAX_BYTES/(DIM*1))
 #define MAX_BLOCK_LEN_ACC (MAX_BYTES/(DIM*4))
 
 typedef int8_t elem_t;
 static const elem_t elem_t_max = 127;
 static const elem_t elem_t_min = -128;
-#endif
 typedef elem_t elem_dram_t;   // element as stored in DRAM
 typedef int32_t acc_t;
 typedef int64_t full_t;
@@ -148,5 +136,18 @@ typedef uint32_t acc_scale_t_bits;
 #define ACC_READ_FULL_WIDTH
 
 #define HAS_FIRST_LAYER_OPTIMIZATIONS
+
+// Per mesh row {exp, frac} of the product / accumulator (ConfigsMx.scala); GEMMINI_PARAMS overrides it at run time.
+static inline void default_mesh_precision(int prod[][2], int acc[][2]) {
+  for (int r = 0; r < DIM; r++) {
+#ifdef GEMMINI_BF16
+    const int pf = 7, af = 7;
+#else
+    const int pf = 3, af = (DIM <= 8 || r >= 15) ? 7 : r < 8 ? 4 : r < 10 ? 5 : 6;
+#endif
+    prod[r][0] = pf == 7 ? 8 : 4; prod[r][1] = pf;
+    acc[r][0] = af == 7 ? 8 : 4; acc[r][1] = af;
+  }
+}
 
 #endif // GEMMINI_PARAMS_H

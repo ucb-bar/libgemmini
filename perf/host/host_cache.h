@@ -8,12 +8,10 @@
 
 namespace gperf {
 
-// One of the CPU's L1 caches (mem.host_tracking = 2): spike's own cache_sim_t -- set-associative with an LFSR
-// random replacer, like Rocket's -- driven by the CPU's traced fetches / loads / stores. It only says hit or miss;
-// memory_system_t turns a miss into stall cycles, and Gemmini's probes read and change its contents.
+// A CPU L1 cache (mem.host_tracking 2) on spike's cache_sim_t; hit/miss only, Gemmini probes can read and change it.
 class host_cache_t : public cache_sim_t {
 public:
-  enum result_t { HIT = 0, MISS = 1, MISS_WRITEBACK = 2 };   // MISS_WRITEBACK: the victim was dirty
+  enum result_t { HIT = 0, MISS = 1, MISS_WRITEBACK = 2 };   // MISS_WRITEBACK: the victim is dirty
 
   host_cache_t(size_t sets, size_t ways, size_t line, const char *name)
       : cache_sim_t(sets, ways, line, name), line_(line) {}

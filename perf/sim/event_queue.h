@@ -13,15 +13,7 @@ namespace gperf {
 
 using done_t = std::function<void(cycle_t)>;
 
-// The simulation clock. Every component is a process that schedules its own next step here, in cycle order
-// (FIFO within a cycle). No component computes a future time for a resource it does not own, so every shared
-// resource is arbitrated in time order -- a request made later in program order can still win an earlier cycle.
-//
-// Two phases per cycle, as clocked logic: at() events (evaluate: read state, decide) run before commit() events
-// (register updates). A commit is invisible to every decision of its own cycle whatever the insertion order, and
-// anything it schedules for the current cycle runs the next one. State that the RTL holds in a register and that
-// one unit sets while another tests it in the same cycle (the store unit's pending banks vs a vector issue) is
-// changed only through commit().
+// Simulation clock: events run in cycle order (FIFO within a cycle); at() evaluates run before commit() register updates.
 class event_queue_t {
 public:
   using fn_t = std::function<void()>;

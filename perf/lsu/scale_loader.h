@@ -7,22 +7,13 @@
 #include <vector>
 
 #include "../memory/memory_system.h"
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/event_queue.h"
 #include "../sim/types.h"
 
 namespace gperf {
 
-// MX_LOAD_SCALES loader (Controller.scala:542-721), outside the reservation station. Loads wait in a
-// scale.start_q queue (the command stream stalls while it is full) and run one at a time: each row is cut into
-// aligned Gets of up to a line, at most scale.slots outstanding, retired in address order at
-// scale.bytes_per_cycle, with scale.row_bubble cycles between rows.
-//
-// The scale memory has two halves per side (x = sel*2 + half; sel 0 = activation / A scales, 1 = weight / B).
-// A loop-managed ("gated") load into half x starts only when x is FREE, and the queue head blocks the ones behind
-// it. Half states: FREE -(gated load starts)-> LOADED -(managed CONFIG_SCALE_MEM selects it)-> INUSE -(a config
-// selects the other half)-> FREE. So loop n+1's scales load into the other half while loop n computes, and loop
-// n+2's wait until loop n+1's config has freed loop n's half -- the scale double buffer.
+// MX_LOAD_SCALES loader (queued, one load at a time); half x = sel*2+half cycles FREE -> LOADED -> INUSE -> FREE (double buffer).
 class scale_loader_t {
 public:
   scale_loader_t(const config_t &c, event_queue_t &eq, memory_system_t &mem);

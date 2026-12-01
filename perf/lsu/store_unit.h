@@ -5,7 +5,7 @@
 #include <deque>
 
 #include "../memory/accumulator.h"
-#include "../params/config.h"
+#include "perf_config.h"
 #include "dma.h"
 #include "../sim/event_queue.h"
 #include "../control/reservation_station.h"
@@ -14,11 +14,7 @@
 
 namespace gperf {
 
-// StoreController + the scratchpad write path + MxRequantizer. Commands run in order from an st.queue_length
-// queue; each reads its rows one per cycle -- from a scratchpad bank's read port, or from an accumulator bank in
-// the cycles the mesh is not writing it -- and its RS entry completes st.completion_lag after the last read.
-// The data then reaches DRAM through the StreamWriter, or the scratchpad (requant_to_spad) through the bank write
-// port at DIM bytes per cycle (priority requant); only fences wait for that.
+// StoreController + MxRequantizer: in-order mvouts from a scratchpad or accumulator bank, written to DRAM or the scratchpad.
 class store_unit_t {
 public:
   store_unit_t(const config_t &c, event_queue_t &eq, scratchpad_t &sp, accumulator_t &acc, dma_writer_t &dma,
@@ -41,14 +37,12 @@ public:
   void accept(uint64_t rs_id, st_cmd_t c);
 
   uint64_t reads() const { return reads_; }
-  // Scratchpad banks a store is still writing (from its start to its last write-port beat): RTL store_pending +
-  // requant_pending, Scratchpad.scala:954-977. DRAM stores never count.
+  // Scratchpad banks a store is still writing (RTL store_pending + requant_pending); DRAM stores never count.
   uint32_t pending_banks() const;
   cycle_t last_write() const { return last_write_; }   // requant output written into the scratchpad
   // An accumulator-source store is reading (its beats are in the requantizer): an FP4 SPAD_REQUANT may not start.
   bool acc_reading() const { return reading_ && acc_src_; }
-  // While hold() is true no accumulator-source store starts (FP4 SPAD_REQUANT waiting or running, Controller
-  // sr_fp4_hold, commit d3e6df6); call process() again when it may have cleared.
+  // While hold() is true no acc-source store starts (FP4 SPAD_REQUANT pending); call process() again once it clears.
   void on_acc_hold(std::function<bool()> hold) { hold_ = std::move(hold); }
   void process();
 

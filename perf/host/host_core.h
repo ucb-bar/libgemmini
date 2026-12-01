@@ -4,17 +4,12 @@
 #include <cstdint>
 #include <unordered_map>
 
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/types.h"
 
 namespace gperf {
 
-// The CPU's in-order pipeline, approximately (mem.host_tracking 2 + host.icache): every executed instruction (from
-// the fetch trace) is decoded once per PC and goes through a register scoreboard -- it issues no earlier than one
-// cycle after the previous one and no earlier than its sources are ready; divides / square roots also wait for
-// their unpipelined unit; a branch adds its measured average penalty (taken / not taken is exact: the next fetched
-// PC). Every latency is measured from the VCS commit traces (tools/commit_latency.py, perf_model_plan.md 13.12).
-// The result is stall cycles beyond one per instruction, added to the CPU clock like the L1 miss stalls.
+// Approximate in-order CPU pipeline: register scoreboard, unpipelined div/sqrt, measured branch penalties; returns stalls beyond 1 CPI.
 class host_core_t {
 public:
   explicit host_core_t(const config_t &c);

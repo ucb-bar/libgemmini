@@ -29,7 +29,6 @@ uint64_t reservation_station_t::alloc(rs_cmd_t c) {
         dep = dep || (e.c.read_banks & o.c.read_banks) || (e.c.vec == 2 && o.c.vec == 2);
       if (e.c.q == Q_VEC && e.c.vec == 2 && q == Q_ST && o.c.sr_ordered_store) dep = true;
       if ((e.c.sr_ordered_store || e.c.scale_cfg_act0) && q == Q_VEC && o.c.vec == 2) dep = true;
-      if (scale_cfg_waits_loads_ && e.c.scale_cfg && q == Q_LD && !o.c.config) dep = true;   // old RTL
       if (dep) { e.deps++; o.dependents.push_back(id); }
     }
   }
@@ -60,8 +59,7 @@ bool reservation_station_t::fp4_sr_waiting() const {
 void reservation_station_t::try_issue(queue_t q) {
   if (last_issue_[q] >= eq_.now()) { kick(q); return; }
   uint64_t cand = 0;
-  if (q == Q_VEC) {   // out of order: the oldest entry that is ready, whose unit is free and whose banks have no
-                      // store rows pending (unit_ok, ReservationStation.scala:574-578)
+  if (q == Q_VEC) {   // out of order: oldest ready entry with a free unit and no pending store banks
     const uint32_t pending = vec_pending_ ? vec_pending_() : 0;
     for (uint64_t id : order_[q]) {
       ent_t &e = ents_[id];

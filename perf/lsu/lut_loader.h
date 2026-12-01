@@ -3,15 +3,14 @@
 
 #include <cstdint>
 
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/event_queue.h"
 #include "../memory/memory_system.h"
 #include "../sim/types.h"
 
 namespace gperf {
 
-// MX_LOAD_LUT loader (Controller.scala:723-833): one TileLink source, one 8-byte Get at a time
-// (sReq -> sResp -> sReq), then lut.fixed_cycles. While it runs, the command stream behind it waits.
+// MX_LOAD_LUT loader: one 8-byte Get at a time, then lut.fixed_cycles; the command stream waits behind it.
 class lut_loader_t {
 public:
   lut_loader_t(const config_t &c, event_queue_t &eq, memory_system_t &mem)

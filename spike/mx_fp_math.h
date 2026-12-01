@@ -7,8 +7,7 @@
 namespace mx {
 
 inline uint16_t f32_to_bf16_rne(float x) {
-  // Canonicalize -0 to +0 to match the Python golden, which never emits BF16
-  // 0x8000 (Python's matmul output uses unsigned 0).
+  // Canonicalize -0 to +0 (the golden never emits BF16 0x8000).
   if (x == 0.0f) return 0;
   union { float f; uint32_t u; } v; v.f = x;
   uint32_t bits = v.u;
@@ -49,7 +48,7 @@ inline float mx_product_saturate(float x, int e_bits, int m_bits) {
   int sat_man = (1 << m_bits) - 2;
   float sat_val = ldexpf(1.0f + sat_man / scale, bias + 1);
   float ax = fabsf(x);
-  // Mirror Python's torch.sign(-0.0) == 0.0 — canonicalize signed zero to +0.
+  // Canonicalize signed zero to +0, as torch.sign(-0.0) does.
   if (ax == 0.0f) return 0.0f;
   if (ax > max_normal) return std::signbit(x) ? -sat_val : sat_val;
   return x;
@@ -147,9 +146,7 @@ inline float fp_quantize_rne_scalar(float x, int e_bits, int m_bits) {
   if (E < emin) {
     int shift = (emin - m_bits) - exp2;
     uint64_t sub_sig = _round_div_pow2_rne_u64(num, shift);
-    // Match Python _round_dyadic_to_scalar: underflow returns unsigned +0,
-    // dropping the sign (so signed-zero never leaks into the accumulator and
-    // ultimately into bf16 0x8000).
+    // Underflow returns +0 so a signed zero never reaches the accumulator.
     if (sub_sig == 0) return 0.0f;
     if (sub_sig >= (1ull << m_bits)) {
       uint64_t total_sig = sub_sig;
@@ -195,9 +192,7 @@ inline float bf16_accum_add(float x, float y) {
 static const uint8_t FP8_E4M3_NAN = 0x7F;
 
 inline uint8_t fp8_e4m3_to_code(float v) {
-  // A non-finite input must PROPAGATE, not become zero. Coding it as 0 is how an upstream
-  // accumulator overflow used to vanish into a plausible-looking all-zero block; the reference
-  // returns NaN here (inf -> inf, nan -> nan under _quantize_elemwise).
+  // A non-finite input propagates as NaN instead of becoming zero.
   if (std::isnan(v)) return FP8_E4M3_NAN;   // NaN sign is unspecified; the golden emits 0x7F
   if (std::isinf(v)) return (uint8_t)((std::signbit(v) ? 0x80 : 0x00) | FP8_E4M3_NAN);
   if (v == 0.0f) return 0;
@@ -211,8 +206,7 @@ inline uint8_t fp8_e4m3_to_code(float v) {
     // Subnormal range [2^-9, 2^-6): quantum = 2^(emin - m_bits) = 2^-9. RNE (OCP round='even').
     float quantum = ldexpf(1.0f, emin - 3);
     int k = (int)nearbyintf(av / quantum);
-    // Underflow keeps its SIGN: the reference returns -0.0 for a negative value that rounds to
-    // zero (only a -0.0 *input* is canonicalized to +0.0, by the v == 0 test above).
+    // Underflow keeps its sign (only a -0.0 input becomes +0.0, above).
     if (k <= 0) return (uint8_t)(s << 7);
     if (k >= 8) return (uint8_t)((s << 7) | (1 << 3));  // rounds up to min normal
     return (uint8_t)((s << 7) | k);
@@ -231,9 +225,7 @@ inline uint8_t fp8_e4m3_to_code(float v) {
 }
 
 inline float fp8_e4m3_decode(uint8_t code) {
-  // 0x7F / 0xFF are E4M3 NaN, not 480.0. fp8_e4m3_to_code only ever emits them for a non-finite
-  // input (finite values saturate to 0x7E = 448), so decoding them as a large finite number is
-  // exactly how an overflow would sneak back in as a plausible operand.
+  // 0x7F / 0xFF are E4M3 NaN (emitted only for non-finite inputs), not 480.0.
   if ((code & 0x7F) == 0x7F) return std::nanf("");
   int s = (code >> 7) & 1;
   int e = (code >> 3) & 0xF;
@@ -261,8 +253,7 @@ inline float fpe8m0_decode(uint8_t code) {
   return ldexpf(1.0f, (int)code - 127);
 }
 
-// Decode a 6-bit FP6 E3M2 code (1 sign | 3 exp | 2 mant, bias=3) to float.
-// Subnormal (exp=0): value = mant * 2^(emin-mant_bits) = mant * 2^-4.
+// Decode a 6-bit FP6 E3M2 code (1 sign | 3 exp | 2 mant, bias 3) to float; subnormal = mant * 2^-4.
 inline float fp6_e3m2_decode(uint8_t code) {
   int s = (code >> 5) & 1;
   int e = (code >> 2) & 0x7;
@@ -284,10 +275,7 @@ inline float fp6_e2m3_decode(uint8_t code) {
   return s ? -val : val;
 }
 
-// BF16 bits -> 6-bit FP6 E3M2 code (sign5 | exp3(4:2,bias3) | man2(1:0)). Rounds STRAIGHT to the
-// E3M2 grid, RNE (OCP round='even'), subnormals kept (allow_denorm). Matches mx._quantize_elemwise
-// (fp6_e3m2, round='even'). Sibling of bf16_bits_to_fp6_e2m3_code: ebits=3, mbits=2, emin=-2,
-// emax=4, bias=3, max_norm=28, subnormal quantum 2^(emin-mbits)=2^-4.
+// BF16 bits -> FP6 E3M2 code: RNE onto the E3M2 grid, subnormals kept (quantum 2^-4), saturating at 28.
 inline uint8_t bf16_bits_to_fp6_e3m2_code(uint16_t bits) {
   int sign = (bits >> 15) & 1;
   int E8 = (bits >> 7) & 0xFF;
@@ -370,8 +358,7 @@ inline void unpack_lut_96bit(const uint32_t dwords[3], uint8_t codes[16]) {
 }
 
 // ---- FP8 E5M2 LUT path (analog of the FP6 functions above) ------------------
-// Decode an 8-bit FP8 E5M2 code (1 sign | 5 exp | 2 mant, bias=15) to float.
-// Subnormal (exp=0): value = mant * 2^(emin - mant_bits) = mant * 2^-16. exp=31 is Inf/NaN.
+// Decode an 8-bit FP8 E5M2 code (1 sign | 5 exp | 2 mant, bias 15) to float; subnormal = mant * 2^-16, exp 31 = Inf/NaN.
 inline float fp8_e5m2_decode(uint8_t code) {
   int s = (code >> 7) & 1;
   int e = (code >> 2) & 0x1F;
@@ -389,8 +376,7 @@ inline void unpack_lut_128bit(const uint32_t dwords[4], uint8_t codes[16]) {
     codes[i] = (uint8_t)((dwords[i >> 2] >> ((i & 3) * 8)) & 0xFF);
 }
 
-// FP8 E5M2 code -> signed fixed-point magnitude (mirrors FP8NearestFinder.scala, altfmt=true:
-// expW=5, mantW=2, bias=15, sigW=3, minSExp=-14, maxShift=29, fixedW=32, shiftW=5).
+// FP8 E5M2 code -> signed fixed-point magnitude (FP8NearestFinder, altfmt=true, fixedW 32).
 inline long long fp8_e5m2_to_fixed_point(uint8_t val) {
   int sign = (val >> 7) & 1;
   int exp  = (val >> 2) & 0x1F;
@@ -420,9 +406,7 @@ inline int fp8_e5m2_nearest_finder(uint8_t in_code, const uint8_t lut[16]) {
   return best;
 }
 
-// E4M3 8-bit code -> exact value * 2^(bias-1) as a signed integer (monotonic magnitude for nearest),
-// mirroring the RTL FP8NearestFinder(altfmt=false): expW=4, mantW=3, bias=7, sigW=4, fixedW=18,
-// shiftW=4. Smallest subnormal maps to 1. Used for the E4M3-quad 4-bit-LUT requant output projection.
+// E4M3 code -> value * 2^(bias-1) as a signed integer (FP8NearestFinder, altfmt=false), for the E4M3-quad LUT requant.
 inline long long fp8_e4m3_to_fixed_point(uint8_t val) {
   int sign = (val >> 7) & 1;
   int exp  = (val >> 3) & 0xF;
@@ -452,8 +436,7 @@ inline int fp8_e4m3_nearest_finder(uint8_t in_code, const uint8_t lut[16]) {
   return best;
 }
 
-// BF16 bits -> 8-bit E5M2 code (RNE ties-to-even; overflow -> max finite 0x7B; Inf/NaN preserved;
-// subnormals down to 2^-16). Matches the golden BF16 -> fp8:e5m2 (qtorch nearest_even) requant cast.
+// BF16 bits -> E5M2 code: RNE, overflow -> max finite 0x7B, Inf/NaN kept, subnormals down to 2^-16.
 inline uint8_t bf16_bits_to_e5m2_code(uint16_t bits) {
   int sign = (bits >> 15) & 1;
   int E = (bits >> 7) & 0xFF;              // bf16 exponent
@@ -492,10 +475,7 @@ inline uint8_t bf16_bits_to_e5m2_code(uint16_t bits) {
 }
 
 // ---- FP6 E2M3 requant-output path (code1/altfmt1, 4-wide-via-LUT sibling of E3M2) ------------
-// BF16 bits -> 6-bit FP6 E2M3 code (sign5 | exp2(4:3,bias1) | man3(2:0)). Consistent with the
-// MxQuant golden (npu-exploration/MXQuant microxcaling fp6_e2m3): ebits=2, mbits=5 (3 mantissa),
-// emax=2, bias=1, max_norm=7.5, quantum 2^-3=0.125, subnormals encoded (allow_denorm), round-half-
-// to-even, saturate_normals. Verified bit-exact vs mx._quantize_elemwise (0/20000).
+// BF16 bits -> FP6 E2M3 code: RNE, subnormals kept (quantum 2^-3), saturating at 7.5.
 inline uint8_t bf16_bits_to_fp6_e2m3_code(uint16_t bits) {
   int sign = (bits >> 15) & 1;
   int E8 = (bits >> 7) & 0xFF;
@@ -530,8 +510,7 @@ inline uint8_t bf16_bits_to_fp6_e2m3_code(uint16_t bits) {
   return (uint8_t)code;
 }
 
-// FP6 E2M3 6-bit code -> exact value * 8 as a signed integer (monotonic magnitude for nearest).
-// subnormal (exp field 0): m*2^-3 -> *8 = m. normal (field f in 1..3): (1+m/8)*2^(f-1) -> *8 = (8+m)<<(f-1).
+// FP6 E2M3 code -> exact value * 8 as a signed integer (monotonic for nearest).
 inline long long fp6_e2m3_to_fixed_point(uint8_t val) {
   val &= 0x3F;
   int sign = (val >> 5) & 1;
@@ -541,8 +520,7 @@ inline long long fp6_e2m3_to_fixed_point(uint8_t val) {
   return sign ? -mag : mag;
 }
 
-// Nearest LUT-entry finder for E2M3 (exact-value distance, argmin, lower index wins). Matches the
-// golden reverse_lut_quantize (float argmin).
+// Nearest LUT-entry finder for E2M3 (exact-value distance, lower index wins).
 inline int fp6e2m3_nearest_finder(uint8_t in_code, const uint8_t lut[16]) {
   long long fixed_in = fp6_e2m3_to_fixed_point(in_code);
   int best = 0;
@@ -556,8 +534,7 @@ inline int fp6e2m3_nearest_finder(uint8_t in_code, const uint8_t lut[16]) {
   return best;
 }
 
-// BF16 -> E3M1 (RNE) -> E2M1 (deterministic map) -> 4-bit FP4 code, mirroring
-// fp4_matmul_model.py::hw_bf16_to_e2m1.
+// BF16 -> E3M1 (RNE) -> E2M1 4-bit FP4 code.
 inline uint8_t bf16_bits_to_fp4_e2m1_code(uint16_t bf16) {
   int sign_bit = (bf16 >> 15) & 1;
   int E = (bf16 >> 7) & 0xFF;
@@ -566,8 +543,7 @@ inline uint8_t bf16_bits_to_fp4_e2m1_code(uint16_t bf16) {
   if (E == 255) return (uint8_t)((sign_bit << 3) | 0x7);
   int e = E - 127;
 
-  // BF16 -> E3M1 magnitude (the float value on the E3M1 grid).
-  // Grid: 0, 0.125, 0.25, 0.375, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8, 12, ...
+  // BF16 -> E3M1 magnitude (grid 0, 0.125, 0.25, 0.375, 0.5, 0.75, 1, 1.5, 2, 3, ...).
   float e3m1_mag;
   if (e >= -2 && e <= 3) {
     int S = 128 + M;

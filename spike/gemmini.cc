@@ -4,14 +4,10 @@
 #define VPU_LANES GEMMINI_DIM   // one spad row = DIM BF16 elements
 #elif defined(GEMMINI_DIM) && GEMMINI_DIM == 8
 #define VPU_LANES 4   // one 8-byte DIM=8 spad row
-#elif defined(GEMMINI_DIM) && GEMMINI_DIM == 4
-#define VPU_LANES 2   // one 4-byte DIM=4 spad row
-#elif defined(GEMMINI_E4M3_NATIVE_QUAD)
-#define VPU_LANES 32  // one 64-byte native-quad spad row (one 16-bit elem_t = one BF16 lane)
 #elif defined(GEMMINI_DIM) && GEMMINI_DIM == 32
 #define VPU_LANES 16  // one 32-byte DIM=32 spad row
 #endif
-#include "../gemmini-rocc-tests/include/vpu_ref.h"   // bit-exact VPU reference (shared with the tests)
+#include "../../gemmini-rocc-tests/include/vpu_ref.h"   // bit-exact VPU reference (shared with the tests)
 #include <riscv/mmu.h>
 #include <riscv/trap.h>
 #include <stdexcept>
@@ -26,9 +22,7 @@
 
 using namespace std;
 
-// DIM=16 builds register as "gemmini" (libgemmini.so); DIM=32 builds register as
-// "gemmini_dim32" (libgemmini_dim32.so) so both meshes coexist as spike extensions.
-// The plain BF16 builds (GEMMINI_BF16) register as "gemmini_bf16_dim<N>".
+// Extension name: gemmini (DIM 16) or gemmini_dim<N>; plain BF16 Gemmini: gemmini_bf16_dim<N>
 #ifdef GEMMINI_BF16
 #if GEMMINI_DIM == 32
 REGISTER_EXTENSION(gemmini_bf16_dim32, []() { return new gemmini_t; })
@@ -37,20 +31,10 @@ REGISTER_EXTENSION(gemmini_bf16_dim8, []() { return new gemmini_t; })
 #else
 REGISTER_EXTENSION(gemmini_bf16_dim16, []() { return new gemmini_t; })
 #endif
-#elif defined(GEMMINI_MX_BF16_ARITH)   // MX mesh with full BF16 multipliers and adders (MxE4M3LutBf16Dim*)
-#if GEMMINI_DIM == 32
-REGISTER_EXTENSION(gemmini_mxbf16_dim32, []() { return new gemmini_t; })
-#else
-REGISTER_EXTENSION(gemmini_mxbf16_dim16, []() { return new gemmini_t; })
-#endif
-#elif defined(GEMMINI_E4M3_NATIVE_QUAD)
-REGISTER_EXTENSION(gemmini_dim32q, []() { return new gemmini_t; })   // native E4M3 quad, 64-B spad rows
 #elif GEMMINI_DIM == 32
 REGISTER_EXTENSION(gemmini_dim32, []() { return new gemmini_t; })
 #elif GEMMINI_DIM == 8
 REGISTER_EXTENSION(gemmini_dim8, []() { return new gemmini_t; })
-#elif GEMMINI_DIM == 4
-REGISTER_EXTENSION(gemmini_dim4, []() { return new gemmini_t; })
 #else
 REGISTER_EXTENSION(gemmini, []() { return new gemmini_t; })
 #endif
@@ -58,8 +42,7 @@ REGISTER_EXTENSION(gemmini, []() { return new gemmini_t; })
 #define dprintf(...) { if (p->get_log_commits_enabled()) printf(__VA_ARGS__); }
 
 #ifdef GEMMINI_BF16
-// Plain BF16 Gemmini: elements are float values that are exactly BF16. RNE float -> BF16 keeps -0 and quiets NaNs,
-// as hardfloat's RecFNToRecFN does (mx::f32_to_bf16_rne canonicalizes -0 for the MX golden, so it is not used here).
+// Plain BF16: RNE float -> BF16 keeping -0 and quieting NaNs, as hardfloat RecFNToRecFN (unlike mx::f32_to_bf16_rne).
 static uint16_t f32_to_bf16_bits(float x) {
   uint32_t u;
   memcpy(&u, &x, sizeof(u));
@@ -76,9 +59,7 @@ static float bf16_bits_to_f32(uint16_t b) {
 
 static float round_to_bf16(float x) { return bf16_bits_to_f32(f32_to_bf16_bits(x)); }
 
-// One mesh PE: a*b + c rounded once to BF16 (hardfloat MulAddRecFN in the BF16 mesh format, RNE). The product of two
-// BF16 values is exact in double; the sum and the double -> float step round to odd, so the final RNE to BF16 gives the
-// same result as a single rounding of the exact a*b + c.
+// One mesh PE: a*b + c rounded once to BF16 (hardfloat MulAddRecFN, RNE); exact product + round-to-odd sum match it.
 static float bf16_fma(float a, float b, float c) {
   const int mode = fegetround();
   fesetround(FE_TOWARDZERO);
@@ -113,8 +94,8 @@ void gemmini_state_t::reset()
   // acc_act = NONE;
   // sys_shift = 0;
   // output_sp_addr = 0;
-  // load_stride = DIM * sizeof(elem_dram_t);
-  // store_stride = DIM * sizeof(elem_dram_t);
+  // load_stride = DIM * sizeof(elem_t);
+  // store_stride = DIM * sizeof(elem_t);
   // pool_stride = 0;
   // load_shrunk = false;
 
@@ -143,8 +124,8 @@ void gemmini_state_t::reset()
   mx_wgt_fmt = 0;
   mx_out_fmt = 0;
   mx_use_lut = 0;
-  mx_lut_en = 0;   // G1: runtime LUT-usage flag (set by MX_LOAD_LUT, cleared by MX_LUT_DISABLE)
-  mx_lut_a_loaded = 0; mx_lut_b_loaded = 0;   // per-operand quad (deproject) flags
+  mx_lut_en = 0;   // set by MX_LOAD_LUT, cleared by MX_LUT_DISABLE
+  mx_lut_a_loaded = 0; mx_lut_b_loaded = 0;   // per-operand quad flags
   mx_scale_dram = 0;
   mx_tiles_I = mx_tiles_J = mx_tiles_K = 0;
   mx_scale_act_sel = mx_scale_wgt_sel = 0;
@@ -181,9 +162,53 @@ void gemmini_state_t::reset()
   printf("    dim = %u\n", DIM);
 }
 
+// per-row mesh precision from the generated gemmini_params.h
+static void load_mesh_precision(int prod[][2], int acc[][2]) {
+  default_mesh_precision(prod, acc);
+  const char *path = getenv("GEMMINI_PARAMS");
+  if (!path || !*path) return;
+  FILE *f = fopen(path, "r");
+  if (!f) { fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s: cannot open\n", path); exit(1); }
+  char line[4096];
+  int found = 0;
+  while (fgets(line, sizeof line, f)) {
+    int dim;
+    if (sscanf(line, "#define DIM %d", &dim) == 1 && dim != DIM) {
+      fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s is DIM %d, this extension is DIM %d\n", path, dim, DIM); exit(1);
+    }
+    const bool p = !strncmp(line, "#define MESH_PROD_PRECISION ", 28), a = !strncmp(line, "#define MESH_ACC_PRECISION ", 27);
+    if (!p && !a) continue;
+    int (*t)[2] = p ? prod : acc, n = 0;
+    for (char *c = line + 27; *c && n < 2 * DIM;)
+      if (isdigit(*c)) { t[n / 2][n % 2] = (int)strtol(c, &c, 10); n++; } else c++;
+    if (n != 2 * DIM) { fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s: MESH precision needs %d rows\n", path, DIM); exit(1); }
+    found++;
+  }
+  fclose(f);
+  if (found != 2) { fprintf(stderr, "gemmini: GEMMINI_PARAMS=%s: no MESH_PROD/ACC_PRECISION\n", path); exit(1); }
+}
+
 void gemmini_t::reset() {
   gemmini_state.reset();
   perf.reset();
+  features = gemmini_features_t::from_env();
+  load_mesh_precision(mesh_prod, mesh_acc);
+}
+
+void gemmini_t::require(bool feature, const char *what) {
+  if (!feature) { fprintf(stderr, "gemmini: %s is not enabled in GEMMINI_CONFIG\n", what); exit(1); }
+}
+
+// operand formats of the MX matmul about to run
+void gemmini_t::require_formats() {
+  const auto &st = gemmini_state;
+  for (int w = 0; w < 2; w++) {
+    const uint8_t f = w ? st.mx_wgt_fmt : st.mx_act_fmt, fp6d = w ? st.mx_wgt_fp6d : st.mx_act_fp6d;
+    if (f == 0) require(fp6d ? features.fp6 : features.fp8, fp6d ? "FP6" : "FP8");
+    if (f == 1) require(features.fp6, "FP6");
+    if (f == 2) require(features.fp4, "FP4");
+  }
+  if (st.kmix_fp6 || st.akmix_fp6) require(features.fp6, "FP6");
 }
 
 template <class T>
@@ -377,8 +402,7 @@ void gemmini_t::mvout(reg_t dram_addr, reg_t sp_addr) {
         const bool is_last = j + DIM >= cols;
         const auto n_cmd = is_last ? norm_cmd : non_terminating_norm_cmd(norm_cmd);
 
-        // Norm is an accumulator-path feature; only read the accumulator for accumulator mvouts.
-        // (Scratchpad mvouts of large MX outputs address rows beyond accum_rows -> avoid OOB.)
+        // norm is accumulator-only; spad mvouts of large MX outputs can address rows past accum_rows
         if (accumulator) {
           should_write = apply_norm(
               &gemmini_state.accumulator.at(spad_row).at(0),
@@ -575,14 +599,17 @@ void gemmini_t::config(reg_t rs1, reg_t rs2) {
       gemmini_state.mx_wgt_altfmt = ((rs1 >> 6) & 0x1) ^ ((rs1 >> 31) & 0x1);
       gemmini_state.mx_act_fmt = (rs1 >> 10) & 0x3;
       gemmini_state.mx_wgt_fmt = (rs1 >> 12) & 0x3;
-      // Direct FP6 (fmt 1 with uselut = 0, RTL MxCmdMode.fp6Direct): one 6-bit code per byte, run on the E4M3-single
-      // path everywhere downstream; only the operand decode differs (E3M2, or E2M3 when that operand's altfmt is set).
+      // direct FP6 (fmt 1, uselut = 0): one 6-bit E3M2/E2M3 code per byte, run on the E4M3-single path
       const bool ul = gemmini_state.mx_use_lut;
       gemmini_state.mx_act_fp6d = (gemmini_state.mx_act_fmt == 1 && !ul) ? (1 | (gemmini_state.mx_fp8_altfmt << 1)) : 0;
       gemmini_state.mx_wgt_fp6d = (gemmini_state.mx_wgt_fmt == 1 && !ul) ? (1 | (gemmini_state.mx_wgt_altfmt << 1)) : 0;
       if (gemmini_state.mx_act_fp6d) { gemmini_state.mx_act_fmt = 0; gemmini_state.mx_fp8_altfmt = 0; }
       if (gemmini_state.mx_wgt_fp6d) { gemmini_state.mx_wgt_fmt = 0; gemmini_state.mx_wgt_altfmt = 0; }
       gemmini_state.mx_out_fmt = (rs1 >> 14) & 0x3;
+      const bool fp6 = gemmini_state.mx_act_fp6d || gemmini_state.mx_wgt_fp6d || gemmini_state.mx_act_fmt == 1 ||
+                       gemmini_state.mx_wgt_fmt == 1 || gemmini_state.mx_out_fmt == 1;
+      if (fp6) require(features.fp6, "FP6");
+      if (fp6 && ul) require(features.lut, "LUT (quad-rate) FP6");
     }
 
     assert(!(new_mode == gemmini_state_t::OS && !new_a_transpose && new_b_transpose) && !(new_mode == gemmini_state_t::WS && new_a_transpose && new_b_transpose));
@@ -754,7 +781,7 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #ifdef GEMMINI_BF16
-          // the partial sum moves down the column through PE rows k = 0..DIM-1, rounded to BF16 at each
+          // partial sum moves down PE rows k = 0..DIM-1, rounded to BF16 at each
           results.at(i).at(j) = bf16_fma(a, gemmini_state.pe_state.at(k).at(j), results.at(i).at(j));
 #else
           results.at(i).at(j) += a * gemmini_state.pe_state.at(k).at(j);
@@ -1208,18 +1235,13 @@ void gemmini_t::mxquant_config_mvout(reg_t rs1, reg_t rs2) {
   gemmini_state.mx_tiles_K             = (rs1 >> 51) & 0x1FF;
   gemmini_state.mx_scale_act_sel       = (rs1 >> 60) & 0x1;
   gemmini_state.mx_scale_wgt_sel       = (rs1 >> 61) & 0x1;
-  // C8.3: MX_SCALE_RESIDENT sourced from rs1 bit 62 of the mxquant scale-config (a FREE bit here).
-  // The requant scale post-passes read this to also write the act-scale window transposed [GN][M].
-  // Sourced here (not the loop flag) so the RTL requantizer -- which reads ex io.mx set by this same
-  // instruction -- sees the identical bit. gemmini_mxquant_config_mvout_resident() sets it.
-  gemmini_state.mx_loop_scale_resident = ((rs1 >> 63) & 0x1) != 0;   // MX_SCALE_RESIDENT (bit63, decoupled from bit62 counter_reset)
+  // rs1 bit 63: scale residency (requant also writes the act-scale window transposed [GN][M]), seen by the RTL requantizer too
+  gemmini_state.mx_loop_scale_resident = ((rs1 >> 63) & 0x1) != 0;
   gemmini_state.mx_lut_update_granularity = rs2 & 0xFFFF;
 }
 
-// VPU_EXEC (MxFp4E3M2E4M3VpuGemminiRocketConfig): rs1 = src1[13:0] | src2[27:14] | dst[41:28] | rows[57:42],
-// rs2 = op[3:0] | bcast[4] | rlen[14:5] | imm[31:16]. Spad row = DIM bytes = 8 LE BF16 lanes. Inputs are read
-// before any output is written (the RTL reads several rows ahead of its writes), addresses wrap at 14 bits.
-// VPU_EXEC / SPAD_REQUANT row-address field width (RTL VpuCmd.fieldW): 14, 15 when the spad has more rows (DIM=8)
+// VPU_EXEC: rs1 = src1[13:0] | src2[27:14] | dst[41:28] | rows[57:42], rs2 = op[3:0] | bcast[4] | rlen[14:5] | imm[31:16]; all inputs read before any write
+// row-address field width (RTL VpuCmd.fieldW): 14, or 15 when the spad has more rows
 #ifdef GEMMINI_BF16
 static const unsigned SPAD_RA_F = 14;   // max(14, log2 spad rows); a BF16 spad has 256 KB / (2*DIM) <= 16384 rows
 #else
@@ -1242,20 +1264,15 @@ void gemmini_t::vpu_exec(reg_t rs1, reg_t rs2) {
     const auto &r = gemmini_state.spad[addr & SPAD_ROW_MASK];
 #if defined(GEMMINI_BF16)
     for (int l = 0; l < VPU_LANES; l++) v[l] = f32_to_bf16_bits(r[l]);
-#elif defined(GEMMINI_E4M3_NATIVE_QUAD)
-    for (int l = 0; l < VPU_LANES; l++) v[l] = (uint16_t)r[l];
 #else
     for (int l = 0; l < VPU_LANES; l++) v[l] = (uint16_t)((uint8_t)r[2 * l] | ((uint8_t)r[2 * l + 1] << 8));
 #endif
   };
-  // one VPU row back into a spad row (BF16 elements in the BF16 build, 16-bit lanes in the native quad build, byte
-  // pairs otherwise)
+  // one VPU row back into a spad row (BF16 elements in the BF16 build, byte pairs otherwise)
   auto wr = [&](uint32_t addr, const uint16_t *v) {
     auto &r = gemmini_state.spad[addr & SPAD_ROW_MASK];
 #if defined(GEMMINI_BF16)
     for (int l = 0; l < VPU_LANES; l++) r[l] = bf16_bits_to_f32(v[l]);
-#elif defined(GEMMINI_E4M3_NATIVE_QUAD)
-    for (int l = 0; l < VPU_LANES; l++) r[l] = (elem_t)v[l];
 #else
     for (int l = 0; l < VPU_LANES; l++) { r[2 * l] = (elem_t)(v[l] & 0xFF); r[2 * l + 1] = (elem_t)(v[l] >> 8); }
 #endif
@@ -1276,12 +1293,8 @@ void gemmini_t::vpu_exec(reg_t rs1, reg_t rs2) {
   }
 }
 
-// SPAD_REQUANT: rs1 = src[13:0] | dst[27:14] | tiled[28] | resident[29] | scale DRAM[62:30], rs2 = M[15:0] | N[31:16] |
-// fp4[32]. FP4: codes = the matmul FP4 requant element (bf16(v / scale) -> E2M1), byte (m/2, n) = row m even low nibble,
-// flat dst + (m/2)*N/16 + n/16 or tiled as the FP4 operand A (dst + ((m/32)*N/16 + n/16)*16 + (m/2)%16).
-// Row-major BF16 tile in the spad -> E4M3 codes (flat or operand-A tiled) + one E8M0 per 32 values along a row, filed
-// row-major to the command's scale DRAM address and, when resident, transposed [GN][M] into the act-scale window.
-// Same block scale / element encoding as the matmul requant golden.
+// SPAD_REQUANT: rs1 = src[13:0] | dst[27:14] | tiled[28] | resident[29] | scale DRAM[62:30], rs2 = M[15:0] | N[31:16] | fp4[32]
+// BF16 spad tile -> E4M3 or FP4 codes (flat or operand-A tiled) + one E8M0 per 32 values, as the matmul requant
 void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
   const uint32_t src = rs1 & SPAD_RA_FMASK, dst = (rs1 >> SPAD_RA_F) & SPAD_RA_FMASK;
   const bool tiled = (rs1 >> (2 * SPAD_RA_F)) & 1;
@@ -1289,12 +1302,10 @@ void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
   const reg_t scale_dram = (rs1 >> (2 * SPAD_RA_F + 2)) & (SPAD_RA_F == 14 ? 0x1FFFFFFFFULL : 0xFFFFFFFFULL);
   const int M = (int)(rs2 & 0xFFFF), N = (int)((rs2 >> 16) & 0xFFFF);
   const bool fp4 = (rs2 >> 32) & 1;
-  // LUT output (rs2[33]): row m's codes are the nearest indices in output codebook mx_lut_c[m >> G] of the format
-  // rs2[34] (FP6 class, else FP8 class) / rs2[35] (alt: E2M3 / E5M2, else E3M2 / E4M3-quad); packed in row pairs
-  // like FP4; scales as the other SPAD_REQUANT outputs (the RTL requantizer's rule).
+  // LUT output (rs2[33]): nearest index in codebook mx_lut_c[m >> G]; rs2[34] FP6 else FP8 class, rs2[35] alt sub-format
   const bool lut = (rs2 >> 33) & 1, lut_fp6 = (rs2 >> 34) & 1, lut_alt = (rs2 >> 35) & 1;
   const int lut_g = (int)((rs2 >> 36) & 0x1F);
-  // DIM=32: the requantizer beat is 2 blocks (b, b+1) of one row, so N is a multiple of 64
+  // DIM=32: one requantizer beat is 2 blocks of a row, so N is a multiple of 64
   if ((DIM != 16 && DIM != 8 && DIM != 4 && DIM != 32) || N % (DIM == 32 ? 64 : 32) != 0 || M % 8 != 0 || ((M * (N / 32)) % 32) != 0 ||
       M * (N / 32) > 2048) {
     fprintf(stderr, "SPAD_REQUANT: needs DIM=8|16|32, N%%32==0 (DIM=32: N%%64==0), M%%8==0, M*N/32 a multiple of 32 and <= 2048\n");
@@ -1369,8 +1380,7 @@ void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
         const uint32_t r = tiled ? dst + (uint32_t)((m / DIM) * (N / DIM) + OR * b + h) * DIM + (uint32_t)(m % DIM)
                                  : dst + OR * blk + (uint32_t)h;
         auto &row = gemmini_state.spad[r & SPAD_ROW_MASK];
-        // a -0.0 element keeps its sign (0x80), as the RTL requantizer does; fp8_e4m3_to_code canonicalizes it to +0
-        // for the Python matmul-requant golden
+        // -0.0 keeps its sign (0x80) as in the RTL requantizer
         for (int c = 0; c < DIM; c++) {
           const float x = v[DIM * h + c] / scale;
           row[c] = (elem_t)(x == 0.0f && std::signbit(x) ? 0x80 : mx::fp8_e4m3_to_code(x));
@@ -1380,8 +1390,7 @@ void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
 }
 
 void gemmini_t::mx_load_scales(reg_t rs1, reg_t rs2) {
-  // rs1[39:0] addr, rs1[63:40] DRAM row pitch; rs2[31:0] bytes/row (1-D: total), [32] sel, [45:33] dest byte
-  // offset, [53:46] rows (0 = 1). Rows land contiguously from dest, matching the RTL loader.
+  // rs1[39:0] addr, [63:40] DRAM row pitch; rs2[31:0] bytes/row, [32] sel, [45:33] dest byte offset, [53:46] rows (0 = 1)
   const reg_t dram_addr = rs1 & 0xFFFFFFFFFFULL;
   const uint32_t pitch = (uint32_t)((rs1 >> 40) & 0xFFFFFF);
   const uint32_t len   = (uint32_t)(rs2 & 0xFFFFFFFFu);
@@ -1445,30 +1454,22 @@ void gemmini_t::mx_read_smem(reg_t rs1, reg_t rs2) {
   }
 }
 
-// Load num_luts × (16 6-bit FP6 E3M2 codes) from DRAM. Each LUT in DRAM is
-// 3 little-endian uint32 words (96 bits) — same on-the-wire format the HW
-// MMIO path expects (lut_mapping_demo.py::pack_lut_hw_words).
-//   rs1 = dram_addr
-//   rs2 = (sel << 32) | num_luts ; sel: 0=B, 1=A, 2=C
+// Load num_luts 16-entry codebooks from DRAM; rs1 = addr, rs2 = entry bits[39:34] | sel[33:32] (0=B, 1=A, 2=C) | num_luts
 void gemmini_t::mx_load_lut(reg_t rs1, reg_t rs2) {
-  gemmini_state.mx_lut_en = 1;   // G1: loading a codebook enables runtime LUT usage
+  gemmini_state.mx_lut_en = 1;
   const reg_t dram_addr = rs1;
   const uint32_t num_luts = (uint32_t)(rs2 & 0xFFFFFFFFu);
   const uint8_t  sel      = (uint8_t)((rs2 >> 32) & 0x3);
-  // Per-operand quad detection: an ACT LUT (sel==1) means the activation is deprojected (quad); a WEIGHT
-  // LUT (sel==0) means the weight is deprojected (quad). This decouples each operand's single-vs-quad
-  // throughput from the global mx_lut_en, so E4M3-single x LUT-quad (dual throughput) selects correctly.
+  // an act (sel 1) or weight (sel 0) codebook makes that operand quad, independent of the other
   if (sel == 1) gemmini_state.mx_lut_a_loaded = 1;
   else if (sel == 0) gemmini_state.mx_lut_b_loaded = 1;
   auto &dst = (sel == 1) ? gemmini_state.mx_lut_a
             : (sel == 2) ? gemmini_state.mx_lut_c
                          : gemmini_state.mx_lut_b;
   if (dst.size() < (size_t)num_luts * 16) dst.resize((size_t)num_luts * 16, 0);
-  // The load carries the codebook ENTRY WIDTH (datatype): FP6/E2M3=6, FP8 E5M2=8. Codebooks are stored in
-  // their native packing (16 * entry_bits bits per table, LE bitstream); each code is stored as one uint8
-  // (fp6 in the low 6). fp6_e3m2_decode reads only the low 6, so a 6-bit code in a uint8 decodes correctly.
+  // codebooks are LE bitstreams of 16 * entry_bits bits; each code is kept in one byte
   int entry_bits = (int)((rs2 >> 34) & 0x3F);
-  if (entry_bits == 0) entry_bits = 6;                 // default FP6
+  if (entry_bits == 0) entry_bits = 6;
   const int lut_bytes = (16 * entry_bits) / 8;          // 12 (fp6) or 16 (e5m2)
   for (uint32_t li = 0; li < num_luts; li++) {
     const reg_t tbase = dram_addr + (reg_t)li * lut_bytes;
@@ -1495,16 +1496,8 @@ void gemmini_t::loop_ws_config_scale_strides(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_B_sc_stride = rs2;
 }
 
-// Native MX DRAM loop (RTL LoopMatmul with A/B/C in DRAM), E4M3-single x E4M3-single or FP4 x FP4 (quad: 2*DIM-row A
-// tiles [M/2][K] row-pair packed, 2*DIM-col B tiles [K][N/2]), BF16 out, no padding.
-// K-tiling: consecutive loops with ex_accumulate (C = NULL except on the last K-tile) add into the same
-// shadow-acc region, as the RTL keeps one acc half while C is NULL.
-// Loop-managed scales (A_sc != 0) mirror the loop unit: 2-D scale loads into half = slot (A skipped when A is
-// resident and the slot's half already holds the same slice), then CONFIG_SCALE_MEM(bounds = I/J/K, both
-// halves = slot, no counter reset). Operands land where the RTL puts them; the math is mx_loop_ws_spad's.
-// Loop-managed scales (LOOP_WS_CONFIG_SCALES): the loop unit's LdS + its in-stream CONFIG_SCALE_MEM. A/B slices go
-// into scale half = slot (A skipped when A is resident and the slot's half already holds the same slice); TWa/TWb =
-// scale bytes per A tile row / B tile col (2*DIM for a quad operand, else DIM), as RTL LdS.
+// Loop-managed scales (LOOP_WS_CONFIG_SCALES): the loop unit's LdS + in-stream CONFIG_SCALE_MEM, into scale half = slot
+// (A skipped when the slot already holds the same slice); TWa/TWb = scale bytes per A row / B col (2*DIM if quad)
 void gemmini_t::mx_loop_managed_scales(uint16_t I, uint16_t J, uint16_t K, reg_t TWa, reg_t TWb, uint8_t slot) {
   const reg_t rows = (reg_t)K * DIM / 32;
   const reg_t dest = (reg_t)slot << 12;
@@ -1530,12 +1523,10 @@ void gemmini_t::mx_loop_managed_scales(uint16_t I, uint16_t J, uint16_t K, reg_t
   gemmini_state.mx_tiles_K = K & 0x1FF;
   gemmini_state.mx_scale_act_sel = slot;
   gemmini_state.mx_scale_wgt_sel = slot;
-  gemmini_state.mx_loop_scale_resident = false;   // G: kept (the loop's config carries the matmul's G)
+  gemmini_state.mx_loop_scale_resident = false;
 }
 
-// Loop-managed codebooks (LOOP_WS_CONFIG_LUTS): RTL LdL loads this block's act-in (rows >> G) and weight (cols >> G)
-// codebooks into each memory's LUT half = slot and the lookups read {half, local}; Spike indexes per loop, so loading
-// them at entry 0 is equivalent.
+// Loop-managed codebooks (LOOP_WS_CONFIG_LUTS): Spike loads them at entry 0, equivalent to the RTL's per-slot halves
 void gemmini_t::mx_loop_managed_luts(uint16_t I, uint16_t J) {
   const int G = gemmini_state.mx_lut_update_granularity;
   if (gemmini_state.loop_ws_A_lut != 0) {
@@ -1552,10 +1543,8 @@ void gemmini_t::mx_loop_managed_luts(uint16_t I, uint16_t J) {
   }
 }
 
-// Mixed-K loop: run as one DRAM loop per stretch of consecutive K-blocks of the same kind, in K order, all
-// accumulating into the same output (so each element's BF16 accumulation follows the K order, as in the RTL).
-// Low K-blocks keep the loop's formats (LUT codebook sets in LUT-ordinal order); plain K-blocks read E4M3-single or
-// direct-FP6 operands from the KMIX / KMIX_A bases. Every base points at the loop's first K-block.
+// Mixed-K loop: one DRAM loop per run of same-kind K-blocks, in K order, accumulating into one output
+// LUT K-blocks keep the loop's formats; plain K-blocks read E4M3-single / direct-FP6 operands from the KMIX bases
 void gemmini_t::mx_loop_ws_dram_kmix(reg_t rs1, reg_t rs2) {
   auto &st = gemmini_state;
   const gemmini_state_t saved = st;
@@ -1575,7 +1564,7 @@ void gemmini_t::mx_loop_ws_dram_kmix(reg_t rs1, reg_t rs2) {
     int kb1 = kb0 + 1;
     while (kb1 < nkb && low(kb1) == lo) kb1++;
     const bool a_plain = saved.akmix && !lo, b_plain = saved.kmix && !lo;
-    // the loop's configuration, with the memories the previous stretches produced (st holds them)
+    // the loop's configuration, keeping the memories earlier stretches produced
     {
       gemmini_state_t cfg = saved;
       cfg.mx_smem.swap(st.mx_smem); cfg.spad.swap(st.spad); cfg.accumulator.swap(st.accumulator);
@@ -1638,8 +1627,7 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
   const uint16_t I = gemmini_state.loop_ws_I, J = gemmini_state.loop_ws_J, K = gemmini_state.loop_ws_K;
   const uint8_t slot = gemmini_state.mx_loop_slot;
   auto &st = gemmini_state;
-  // Each operand is one of: E4M3-single (or direct FP6) -- 1 row / col per lane; FP4 direct; or a LUT operand
-  // (FP6 E3M2/E2M3, FP8 E4M3-quad/E5M2, flat or loop-managed codebooks). FP4 and LUT operands are quad (2 per lane).
+  // operands: E4M3-single / direct FP6 (1 per lane), or FP4 / LUT (quad, 2 per lane)
   const auto lutq = [&](uint8_t f, bool alt, bool loaded, uint64_t ptr) {
     return f == 1 || (f == 0 && (alt || loaded || ptr != 0)); };
   const bool act_single = st.mx_act_fmt == 0 && !st.mx_fp8_altfmt && !st.mx_lut_a_loaded && st.loop_ws_A_lut == 0;
@@ -1648,14 +1636,9 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
   const bool wgt_fp4 = st.mx_wgt_fmt == 2 && !st.mx_wgt_altfmt && !st.mx_lut_b_loaded && st.loop_ws_B_lut == 0;
   const bool act_ok = act_single || act_fp4 || lutq(st.mx_act_fmt, st.mx_fp8_altfmt, st.mx_lut_a_loaded, st.loop_ws_A_lut);
   const bool wgt_ok = wgt_single || wgt_fp4 || lutq(st.mx_wgt_fmt, st.mx_wgt_altfmt, st.mx_lut_b_loaded, st.loop_ws_B_lut);
-#ifdef GEMMINI_E4M3_NATIVE_QUAD
-  const bool nq = act_single && wgt_single;   // native E4M3 quad build: E4M3 x E4M3 is always quad (mode9), direct codes
-#else
-  const bool nq = false;
-#endif
-  const reg_t TWa = (act_single && !nq) ? DIM : 2 * DIM;   // scale bytes per tile row (act) / col (wgt)
-  const reg_t TWb = (wgt_single && !nq) ? DIM : 2 * DIM;
-  // pad_I (last row tile short by pad_I rows) only with a single act (one row per lane, DIM rows per tile)
+  const reg_t TWa = act_single ? DIM : 2 * DIM;   // scale bytes per tile row (act) / col (wgt)
+  const reg_t TWb = wgt_single ? DIM : 2 * DIM;
+  // pad_I only with a single act
   const uint16_t pad_I = gemmini_state.loop_ws_pad_I;
   if (!(act_ok && wgt_ok) || gemmini_state.mx_out_fmt != 3 || (rs2 & 0x7) ||
       (pad_I && !act_single) || gemmini_state.loop_ws_pad_J || gemmini_state.loop_ws_pad_K ||
@@ -1664,14 +1647,13 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
     exit(1);
   }
   const uint32_t half = (BANK_NUM * BANK_ROWS) / 2;
-  // spad id 0: the slot's a_addr_start / b_addr_end (LOOP_WS_CONFIG_SPAD_AB, else the slot's half), as the RTL
+  // spad id 0: the slot's a_addr_start / b_addr_end (LOOP_WS_CONFIG_SPAD_AB, else the slot's half)
   const uint32_t A_sp = a_spad_id ? (a_spad_id - 1) * half : gemmini_state.mx_slot_a_start[slot];
   const uint32_t B_end = b_spad_id ? b_spad_id * half : gemmini_state.mx_slot_b_end[slot];
   const uint32_t B_sp = B_end - (uint32_t)K * J * DIM;
 
   gemmini_state.mx_lut_kb = (rs2 >> 12) & 1;
-  // codebooks first: a loop-managed codebook makes that operand quad for the loop's own scale loads (the RTL tags
-  // the loop's commands LUT at LOOP_WS, LoopMatmul.scala), so its scales are filed in the quad layout
+  // codebooks first: a loop-managed codebook makes that operand quad for the scale loads
   if (gemmini_state.loop_ws_A_lut != 0 || gemmini_state.loop_ws_B_lut != 0) mx_loop_managed_luts(I, J);
   if (gemmini_state.loop_ws_A_sc != 0) mx_loop_managed_scales(I, J, K, TWa, TWb, slot);
 
@@ -1699,9 +1681,7 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
 
 void gemmini_t::mvout_spad(reg_t rs1, reg_t rs2) {
 #ifdef GEMMINI_BF16
-  // STORE_SPAD (BF16 build): accumulator rows -> pre-activation, acc scale, activation, RNE to BF16 -> spad rows, as the
-  // RTL's acc -> spad bank write. rs1 = dst spad row [31:0] | row stride [63:32] (bit 63: unit stride); rs2 = rows |
-  // cols | acc address, as mvout. Each DIM-col block b of the rows lands as one DIM-row spad tile: row (b*DIM + r)*stride.
+  // STORE_SPAD: acc rows -> activation -> RNE BF16 -> spad; rs1 = dst row | stride[63:32] (bit 63: unit); rs2 as mvout
   const uint32_t dst_base = (uint32_t)(rs1 & 0x3FFFFFFF);
   const uint32_t stride_field = (uint32_t)(rs1 >> 32);
   const uint32_t step = (stride_field >> 31) ? 1 : stride_field;
@@ -1761,13 +1741,9 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   }
   gemmini_state.mx_loop_spad_marker = true;
   gemmini_state.mx_loop_skips = (uint8_t)(rs2 & 0x3F);
-  gemmini_state.mx_loop_reuse_tiled = ((rs2 >> 10) & 0x1) != 0;   // LOOP_WS_REQUANT_TILED
-  // C8.3: mx_loop_scale_resident is no longer sourced here (rs2 bit11). It now comes from
-  // gemmini_mxquant_config_mvout rs1 bit 62 (see mxquant_config_mvout), so the RTL requantizer
-  // can see the same flag on the scale-config path. rs2 bit11 is left free.
-  // rs1 bit 0 is `ex_accumulate`, exactly as in the stock loop_ws (:712). Every caller already
-  // passes it -- gemmini_loop_ws_spad's macro ends `| ((full_C) << 1) | (ex_accumulate)` -- but this
-  // handler used to discard rs1 wholesale, so the MX path ALWAYS accumulated.
+  gemmini_state.mx_loop_reuse_tiled = ((rs2 >> 10) & 0x1) != 0;
+  // rs2 bit 11 is free; scale residency comes from the mxquant scale config
+  // rs1 bit 0 = ex_accumulate, as in loop_ws
   const bool ex_accumulate = rs1 & 1;
 
   const uint32_t C_spad = (uint32_t)((rs2 >> 32) & 0xFFFFFFFFu);
@@ -1778,8 +1754,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   const uint8_t actf = gemmini_state.mx_act_fmt;
   const uint8_t wgtf = gemmini_state.mx_wgt_fmt;
 
-  // Decode a B (weight) nibble by the WEIGHT format, so act and weight may differ (asymmetric).
-  // wgtf==2: fp4 direct; else weight-LUT deproject (fp6 e3m2/e2m3, or fp8 e4m3/e5m2 by altfmt).
+  // decode a weight nibble by the weight format: FP4 direct, else weight-LUT deproject
   auto decode_B_nib = [&](uint8_t nib, int bcol, int k_outer) -> float {
     if (wgtf == 2) return fp4_e2m1_decode(nib);
     const int Gw = gemmini_state.mx_lut_update_granularity;
@@ -1790,10 +1765,6 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     return gemmini_state.mx_wgt_altfmt ? fp6_e2m3_decode(code) : fp6_e3m2_decode(code);
   };
 
-  // Per mesh row {exp, frac} of the product / accumulator, from the config's gemmini_params.h (see Makefile PARAMS_*)
-  static const int mesh_prod[][2] = MESH_PROD_PRECISION, mesh_acc[][2] = MESH_ACC_PRECISION;
-  static_assert(sizeof(mesh_prod) / sizeof(mesh_prod[0]) == DIM && sizeof(mesh_acc) / sizeof(mesh_acc[0]) == DIM,
-                "MESH_*_PRECISION must have DIM rows");
   int8_t prod_e[DIM], prod_m[DIM], acc_e[DIM], acc_m[DIM];
   for (int kk = 0; kk < DIM; kk++) {
     prod_e[kk] = mesh_prod[kk][0]; prod_m[kk] = mesh_prod[kk][1];
@@ -1801,18 +1772,11 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   }
   const int GROUP = 32;
   const size_t smem_base = (size_t)C_spad * DIM;
-  // RTL applies the store activation (config_st acc_act) on the acc READ path: ReLU affects what is
-  // stored, never the accumulator itself (K-tiles keep accumulating pre-ReLU partial sums).
+  // store activation applies on the acc read path; the accumulator keeps pre-ReLU sums
   const bool out_relu = gemmini_state.acc_act == gemmini_state_t::RELU;
   auto relu_bf16 = [&](uint16_t v) -> uint16_t { return (out_relu && (v & 0x8000)) ? 0 : v; };
 
-  // Stock loop_ws drops the accumulator's accumulate bit on the first k-tile when the caller asked
-  // to overwrite (`if (!ex_accumulate && k == 0)`, :848), which is what lets a C region be reused.
-  // The MX path had no equivalent: it did `smem[idx] = bf16_accum_add(prev, scaled)` unconditionally,
-  // so every matmul added to whatever that region already held. That forced callers to keep each C
-  // region disjoint for the whole life of the program -- and silently corrupted any that reused one,
-  // since mvout frees the SPAD rows but never touches this shadow accumulator. Honour the bit here.
-  // Zeroing the region up front is equivalent to the per-tile guard and costs one pass.
+  // without ex_accumulate, zero the C region first so it overwrites instead of adding (as loop_ws)
   auto clear_smem_if_overwrite = [&](int M_out, int N_out) {
     if (ex_accumulate) return;
     const size_t n = (size_t)M_out * (size_t)N_out;
@@ -1823,11 +1787,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     }
   };
 
-  // Internal-spad model (standalone MxGemminiRocket): deposit the MX output (already computed into
-  // mx_smem, row-major) into the normal scratchpad at C_spad so a regular mvout drains it -- same as
-  // the RTL, which routes the requant/BF16 output back into its internal scratchpad. mvout copies
-  // spad bytes raw (DIM int8/row), so byte k of the packed output -> spad[C_spad + k/DIM][k%DIM].
-  // Output word count W (uint16): BF16=M*N, FP8=M*N/2, FP4/FP6=M*N/4 (packing), from mx_out_fmt.
+  // copy the packed MX output from mx_smem into the spad at C_spad (byte k -> row k/DIM, col k%DIM) for mvout
   auto deposit_to_spad = [&](int M_out, int N_out) {
     if (gemmini_state.mx_acc_dest) return;
     if (gemmini_state.mx_dram_out) {   // native DRAM loop: BF16 C -> DRAM, row pitch C_stride elements
@@ -1840,9 +1800,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
       return;
     }
     const size_t out_elems = (size_t)M_out * (size_t)N_out;
-    // Symmetric output encoding: only PLAIN E4M3-single (fp8/code0, altfmt0, no LUT) is 8-bit direct.
-    // Every LUT sub-format -- E4M3-quad, E5M2 (fp8/altfmt1), E3M2/E2M3 (fp6), FP4 -- writes 4-bit LUT
-    // indices (0.5 byte/elem), per the "always 4-bit LUT index" requant-output convention.
+    // only plain E4M3-single output is 8-bit; every other requant output is 4-bit codes
     const bool out_e4m3_single = (gemmini_state.mx_out_fmt == 0) &&
                                  !gemmini_state.mx_fp8_altfmt && !gemmini_state.mx_lut_en;
     const size_t W = (gemmini_state.mx_out_fmt == 3) ? out_elems        // BF16: 1 u16/elem
@@ -1851,13 +1809,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     const size_t need = (size_t)C_spad + (2 * W + DIM - 1) / DIM + 1;
     if (gemmini_state.spad.size() < need)
       gemmini_state.spad.resize(need, std::vector<elem_t>(DIM, 0));
-    // LOOP_WS_REQUANT_TILED (rs2 bit10): deposit the requant output in the BLOCK-TILED operand-A
-    // layout instead of flat row-major, so the resident output can be re-read in place as the next
-    // matmul's operand A (chained matmul, zero DRAM). Only for requant formats (FP8/FP4/FP6); BF16
-    // non-requant keeps flat. Byte k (0..2W-1) of the packed output = element (hw=k/N, col=k%N)
-    // [hw = m for FP8, m/2 for the nibble formats, exactly as operand A is packed]. Tiled address =
-    // C_spad + (i*tiles_N + nt)*DIM + r, byte col%DIM (i=hw/DIM, r=hw%DIM, nt=col/DIM) -- identical
-    // to the operand-A read A_sp + (i*tiles_K + kt)*DIM + r. Flat is byte k -> C_spad+k/DIM,k%DIM.
+    // LOOP_WS_REQUANT_TILED: requant output in the operand-A tiled layout so the next matmul reads it in place
     const bool tiled = gemmini_state.mx_loop_reuse_tiled && (gemmini_state.mx_out_fmt != 3);
     const size_t tiles_N = (size_t)N_out / (size_t)DIM;
     for (size_t w = 0; w < W; w++) {
@@ -1880,23 +1832,11 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     }
   };
 
-#ifdef GEMMINI_E4M3_NATIVE_QUAD
-  // native E4M3 quad: E4M3 x E4M3 (direct codes, no LUT) is always the 4-wide quad path below
-  const bool nq = actf == 0 && wgtf == 0 && !gemmini_state.mx_fp8_altfmt && !gemmini_state.mx_wgt_altfmt;
-  if (nq && gemmini_state.mx_out_fmt != 3 && gemmini_state.mx_out_fmt != 0) {
-    printf("MX native E4M3 quad: BF16 or E4M3 output only\n"); exit(1);
-  }
-#else
-  const bool nq = false;
-#endif
-  // E4M3 requant of one 32-wide output block (row m, block bi) of the BF16 tile in mx_smem: files its E8M0 scale
-  // (DRAM [M][N/32], and the act-scale window when resident) and returns the 32 codes in out.
-  // FP4 requant post-pass (out_mx_fmt == 2): BF16 tile in mx_smem -> packed 4-bit FP4 codes in HW-tiled layout
-  // (byte (m/2, j): low nibble = row 2r, high = 2r+1), per-row per-32-col e8m0 scales to mx_scale_dram.
+  // FP4 requant: BF16 tile -> E2M1 codes (byte (m/2, j), even row low nibble) + per-32-col E8M0 scales
   auto fp4_requant_post = [&](int M_DIM, int N_DIM) {
     const int GROUP_OUT = 32;
     const int N_blocks  = N_DIM / GROUP_OUT;
-    const int log2_pmax = 0;  // _po2 convention (was 2) so chained FP4 requant output stays in range
+    const int log2_pmax = 0;   // keeps chained FP4 requant output in range
     const reg_t scale_dram = gemmini_state.mx_scale_dram;
     for (int m = 0; m < M_DIM; m++) {
       for (int bi = 0; bi < N_blocks; bi++) {
@@ -1922,10 +1862,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
         if (scale_dram != 0) {
           p->get_mmu()->store<uint8_t>(scale_dram + (reg_t)bi * M_DIM + m, scale_code);   // block-major [GN][M]
         }
-        // C8.1 scale residency: also write the act-scale window in TRANSPOSED [GN][M] layout
-        // (a_off = block*M + row), so the next matmul reads these as its A-scales in place -- no
-        // DRAM round-trip / SW reload. Runs in the STORE phase (after this matmul's compute has
-        // finished reading the current A-scales), so no read/write race on Spike. Gated flag.
+        // resident: also write the act-scale window transposed [GN][M] for the next matmul
         if (gemmini_state.mx_loop_scale_resident) {
           const size_t a_off_out = (size_t)(1 - gemmini_state.mx_scale_act_sel) * 4096 + (size_t)bi * (size_t)M_DIM + (size_t)m;   // the act half not read
           if (a_off_out >= gemmini_state.mx_scale_a_mem.size())
@@ -1936,10 +1873,9 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
         float scale = fpe8m0_decode(scale_code);
         for (int jj = 0; jj < GROUP_OUT; jj++) {
           const int j = bi * GROUP_OUT + jj;
-          // Match Python: q_bf16_rne(block / scale) then hw_bf16_to_e2m1.
+          // bf16(v / scale) -> E2M1
           uint16_t scaled_bf16 = f32_to_bf16_rne(vals[jj] / scale);
           uint8_t code = mx::bf16_bits_to_fp4_e2m1_code(scaled_bf16);
-          // HW-tiled: byte (m/2, j) holds (m even => low nibble, m odd => high).
           const size_t byte_pos = (size_t)(m >> 1) * N_DIM + j;
           const size_t u16_idx  = smem_base + byte_pos / 2;
           uint16_t cur = gemmini_state.mx_smem[u16_idx];
@@ -1955,14 +1891,11 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   
   };
 
+  // E4M3 requant of block (m, bi): files its E8M0 scale and returns the 32 codes
   auto e4m3_block_requant = [&](int m, int bi, int M_DIM, int N_DIM, uint8_t *out) {
     const int GROUP_OUT = 32;
-    const int N_blocks = N_DIM / GROUP_OUT;
     const reg_t scale_dram = gemmini_state.mx_scale_dram;
-    // Block max. Non-finite values are tracked SEPARATELY because NaN loses every `>`
-    // comparison and would otherwise be invisible here; the reference propagates it
-    // (torch's amax does), and an overflow that silently becomes a plausible block is the
-    // single worst failure mode this path had.
+    // block max; NaN/Inf tracked separately so they propagate
     float max_abs = 0.0f;
     bool has_nan = false, has_inf = false;
     for (int j = bi * GROUP_OUT; j < (bi + 1) * GROUP_OUT; j++) {
@@ -1973,22 +1906,12 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
       float a = fabsf(v);
       if (a > max_abs) max_abs = a;
     }
-    // MXQuant's end-to-end convention (MXQuant/end_to_end_linear/mx_block_quant.py::_po2):
-    //   X = 2^floor(log2(max(amax, FLT_EPSILON)))
-    // There is NO `- emax` term, so a block's max lands in [1,2) rather than [256,512).
-    // See planning/chain_seam_hw_notes.md §8: this is the convention the LLM evaluations
-    // use, and it also puts 16*|A|max*|B|max four times UNDER the mesh accumulator's 2^8
-    // bound, which is what made chained MX matmuls overflow. Matches the RTL's
-    // log2_pmax_floor = 0 (MxRequantizer.scala).
-    // The eps clamp subsumes the all-zero block (amax == 0 -> code 104), so there is no
-    // separate sentinel -- and with it goes the old ambiguity where code 0 meant both
-    // "all-zero block" and "the accumulator overflowed".
+    // X = 2^floor(log2(max(amax, FLT_EPSILON))), no -emax term (RTL log2_pmax_floor = 0); all-zero block -> code 104
     uint8_t scale_code;
     float scale;
     if (has_nan || has_inf) {
       scale_code = 0xFF;                    // E8M0 NaN -- the only out-of-band code E8M0 has
-      // Reproduce the reference's X exactly so the element codes match byte-for-byte:
-      // /inf sends finite siblings to 0 and the inf itself to NaN; /nan sends all to NaN.
+      // /inf sends finite values to 0 and inf to NaN; /nan sends all to NaN
       scale = has_nan ? (float)NAN : (float)INFINITY;
     } else {
       const float amax = (max_abs < FLT_EPSILON) ? FLT_EPSILON : max_abs;
@@ -2001,10 +1924,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     if (scale_dram != 0) {
       p->get_mmu()->store<uint8_t>(scale_dram + (reg_t)bi * M_DIM + m, scale_code);   // block-major [GN][M]
     }
-    // C8.1 scale residency: also write the act-scale window in TRANSPOSED [GN][M] layout
-    // (a_off = block*M + row), so the next matmul reads these as its A-scales in place -- no
-    // DRAM round-trip / SW reload. Runs in the STORE phase (after this matmul's compute has
-    // finished reading the current A-scales), so no read/write race on Spike. Gated flag.
+    // resident: also write the act-scale window transposed [GN][M] for the next matmul
     if (gemmini_state.mx_loop_scale_resident) {
       const size_t a_off_out = (size_t)(1 - gemmini_state.mx_scale_act_sel) * 4096 + (size_t)bi * (size_t)M_DIM + (size_t)m;   // the act half not read
       if (a_off_out >= gemmini_state.mx_scale_a_mem.size())
@@ -2016,11 +1936,8 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
       out[jj] = mx::fp8_e4m3_to_code(bf16_to_f32(relu_bf16(gemmini_state.mx_smem[smem_base + (size_t)m * N_DIM + bi * GROUP_OUT + jj])) / scale);
   };
 
-  if (!nq && actf == 0 && !gemmini_state.mx_fp8_altfmt && !gemmini_state.mx_lut_a_loaded) {
-    // E4M3-single ACTIVATION (direct 8-bit, 1 row/lane). The WEIGHT is single (E4M3 direct, 1 col/lane
-    // -> 16x16 tile) OR quad (fp4/fp6/E5M2 nibble-packed, 2 col/lane -> 16x32 tile). This is the
-    // single x quad "dual throughput" case (modes 6/7): TM=16 always (single act), TN=32 iff wgt quad.
-    // E4M3 weight with a weight LUT loaded is quad too (mode13: E4M3-single act x E4M3-quad wgt).
+  if (actf == 0 && !gemmini_state.mx_fp8_altfmt && !gemmini_state.mx_lut_a_loaded) {
+    // E4M3-single act (1 row/lane) x single weight (DIM-wide tile) or quad weight (2*DIM-wide)
     const bool wgt_quad = (wgtf != 0) || gemmini_state.mx_wgt_altfmt || gemmini_state.mx_lut_b_loaded;
     const int TM = DIM;
     const int TN = wgt_quad ? 2*DIM : DIM;
@@ -2029,10 +1946,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     const int N_DIM = TJ * TN;
     clear_smem_if_overwrite(M_DIM, N_DIM);
 
-    // Single act x single wgt: model the RTL ScaleFactorMem read address -- tile counters (i fastest)
-    // that wrap at the CONFIG_SCALE_MEM bounds and persist across loops, plus the act/wgt half select
-    // (+4096B). Byte = sel*4096 + (bound*(ck >> log2(32/DIM)) + c)*DIM + lane. Equals the per-loop
-    // formula below when bounds == loop dims and the counters start at 0. Quad weights keep that formula.
+    // single x single: RTL ScaleFactorMem address, tile counters wrap at CONFIG_SCALE_MEM bounds and persist across loops
     const bool sc_rtl = !wgt_quad;
     int sc_kshift = 0;
     while ((DIM << sc_kshift) < GROUP) sc_kshift++;
@@ -2101,16 +2015,13 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
       }
     }
 
-    // FP8 requant post-pass: when out_mx_fmt == 0 (FP8 E4M3) we replace the BF16
-    // tile contents in-place with packed FP8 codes (2 per uint16_t) and emit
-    // per-row per-N-group e8m0 scale codes to user DRAM at mx_scale_dram.
+    // E4M3 requant: BF16 tile -> packed FP8 codes in place + E8M0 scales to mx_scale_dram
     if (gemmini_state.mx_out_fmt == 0) {
       const int GROUP_OUT = 32;
       const int N_blocks = N_DIM / GROUP_OUT;
-      const reg_t scale_dram = gemmini_state.mx_scale_dram;
       for (int m = 0; m < M_DIM; m++) {
         for (int bi = 0; bi < N_blocks; bi++) {
-          uint8_t codes[32];   // all 32 read before any of this block is overwritten below
+          uint8_t codes[32];
           e4m3_block_requant(m, bi, M_DIM, N_DIM, codes);
           for (int jj = 0; jj < GROUP_OUT; jj++) {
             const int j = bi * GROUP_OUT + jj;
@@ -2129,16 +2040,9 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     return;
   }
 
-  if (nq || actf == 1 || (actf == 0 && (gemmini_state.mx_lut_a_loaded || gemmini_state.mx_fp8_altfmt))) {
-    // LUT path (4-wide) for the ACTIVATION (quad, 2 rows/lane). A in spad is 4-bit LUT indices. The
-    // WEIGHT is quad (nibble LUT indices, TN=32) OR E4M3-single (direct 8-bit, 1 col/lane, TN=16 ->
-    // 32x16 dual-throughput tile, modes 2/5). wgt_single = fp8/code0, altfmt0, no weight LUT loaded.
-    const bool wgt_single = !nq && (wgtf == 0) && !gemmini_state.mx_wgt_altfmt && !gemmini_state.mx_lut_b_loaded;
-    // native quad: lane = (even, odd) E4M3 codes, element 0 in the low byte
-    auto nq_code = [&](uint32_t row, int lane, int hi) -> float {
-      const uint16_t v = (uint16_t)gemmini_state.spad.at(row).at(lane);
-      return fp8_e4m3_decode((uint8_t)(hi ? (v >> 8) : (v & 0xFF)));
-    };
+  if (actf == 1 || (actf == 0 && (gemmini_state.mx_lut_a_loaded || gemmini_state.mx_fp8_altfmt))) {
+    // quad LUT act (2 rows/lane, 4-bit indices) x quad weight or E4M3-single weight
+    const bool wgt_single = (wgtf == 0) && !gemmini_state.mx_wgt_altfmt && !gemmini_state.mx_lut_b_loaded;
     const int TM = 2*DIM;
     const int TN = wgt_single ? DIM : 2*DIM;
     const uint32_t B_sp = gemmini_state.mx_loop_b_spad - (uint32_t)TK * TJ * DIM;
@@ -2146,7 +2050,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     const int N_DIM = TJ * TN;
     clear_smem_if_overwrite(M_DIM, N_DIM);
     const int G = gemmini_state.mx_lut_update_granularity;
-    // Decode by (code, altfmt): fp8 -> altfmt? E5M2 : E4M3 ; fp6 -> altfmt? E2M3 : E3M2.
+    // fp8: E5M2 if altfmt else E4M3; fp6: E2M3 if altfmt else E3M2
     float (*lut_decode)(uint8_t) = (actf == 0)
       ? (gemmini_state.mx_fp8_altfmt ? fp8_e5m2_decode : fp8_e4m3_decode)
       : (gemmini_state.mx_fp8_altfmt ? fp6_e2m3_decode : fp6_e3m2_decode);
@@ -2161,7 +2065,6 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
           for (int kk = 0; kk < DIM; kk++) {
             float A_col[2*DIM], B_row[2*DIM];
             for (int m = 0; m < TM; m++) {
-              if (nq) { A_col[m] = nq_code(A_t + (m >> 1), kk, m & 1); continue; }
               uint8_t byte = (uint8_t)gemmini_state.spad.at(A_t + (m >> 1)).at(kk);
               uint8_t nib = (m & 1) ? ((byte >> 4) & 0xF) : (byte & 0xF);
               const size_t lut_idx = (size_t)((i * TM + m) >> G);
@@ -2169,9 +2072,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
               A_col[m] = lut_decode(code);
             }
             for (int n = 0; n < TN; n++) {
-              if (nq) {
-                B_row[n] = nq_code(B_t + kk, n >> 1, n & 1);
-              } else if (wgt_single) {
+              if (wgt_single) {
                 B_row[n] = mx_single_decode((uint8_t)gemmini_state.spad.at(B_t + kk).at(n), gemmini_state.mx_wgt_fp6d);
               } else {
                 uint8_t byte = (uint8_t)gemmini_state.spad.at(B_t + kk).at(n >> 1);
@@ -2207,59 +2108,23 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
       }
     }
 
-    if (nq) {
-      // native E4M3 quad: E4M3 requant coalesced into the next matmul's operand-A lanes (row 2r code low byte, row
-      // 2r+1 high byte). Flat: lane w = p*N + n -> spad row C_spad + w/DIM, lane w%DIM. Tiled (LOOP_WS_REQUANT_TILED):
-      // operand-A tile (p/DIM, n/DIM) at C_spad + ((p/DIM)*(N/DIM) + n/DIM)*DIM, row p%DIM, lane n%DIM
-      if (gemmini_state.mx_out_fmt == 0) {
-        if (gemmini_state.mx_dram_out) { printf("MX native E4M3 quad: E4M3 output only to the scratchpad\n"); exit(1); }
-        const bool tiled = gemmini_state.mx_loop_reuse_tiled;
-        std::vector<uint8_t> codes((size_t)M_DIM * N_DIM);
-        for (int m = 0; m < M_DIM; m++)
-          for (int bi = 0; bi < N_DIM / GROUP; bi++)
-            e4m3_block_requant(m, bi, M_DIM, N_DIM, &codes[(size_t)m * N_DIM + bi * GROUP]);
-        const size_t lanes = (size_t)M_DIM / 2 * N_DIM;
-        const size_t need = (size_t)C_spad + lanes / DIM + 1;
-        if (gemmini_state.spad.size() < need) gemmini_state.spad.resize(need, std::vector<elem_t>(DIM, 0));
-        for (int pr = 0; pr < M_DIM / 2; pr++)
-          for (int n = 0; n < N_DIM; n++) {
-            const size_t w = (size_t)pr * N_DIM + n;
-            const size_t row = tiled ? (size_t)C_spad + ((size_t)(pr / DIM) * (N_DIM / DIM) + n / DIM) * DIM + pr % DIM
-                                     : (size_t)C_spad + w / DIM;
-            gemmini_state.spad[row][tiled ? n % DIM : w % DIM] =
-              (elem_t)(codes[(size_t)(2 * pr) * N_DIM + n] | (codes[(size_t)(2 * pr + 1) * N_DIM + n] << 8));
-          }
-        return;
-      }
-      deposit_to_spad(M_DIM, N_DIM);
-      return;
-    }
-
-    // FP4 requant output (e.g. LUT act x E4M3-single weight, rqfp4): direct E2M1 codes, no C_lut
+    // FP4 requant output: direct E2M1 codes
     if (gemmini_state.mx_out_fmt == 2) {
       fp4_requant_post(M_DIM, N_DIM);
       deposit_to_spad(M_DIM, N_DIM);
       return;
     }
 
-    // FP6 requant post-pass: when out_mx_fmt == 1 project each BF16 value
-    // onto the per-row C_lut and pack the resulting 4-bit LUT index in HW-tiled
-    // layout (byte (m/2, j): low nibble for m=2r, high for m=2r+1).
-    // Symmetric 4-bit-LUT requant output. Which sub-format is written is chosen by (mx_out_fmt, altfmt):
-    //   fp8/code0 + altfmt1 -> E5M2 (log2_pmax=16); fp6/code1 + altfmt0 -> E3M2 (4); + altfmt1 -> E2M3 (2).
-    // All three pack 4-bit LUT indices (nibble-packed, HW-tiled) via the per-row C_lut nearest-finder.
+    // 4-bit LUT requant (E5M2, E4M3-quad, E3M2, E2M3): nearest index in the row's C_lut, nibble-packed HW-tiled
     const bool alt_out       = gemmini_state.mx_fp8_altfmt != 0;
     const bool out_e5m2      = (gemmini_state.mx_out_fmt == 0) && alt_out;
-    // E4M3-quad: code0/altfmt0 requant output, but we are in the LUT branch (lut_en set), so it emits
-    // 4-bit LUT indices like the others. E4M3-single (non-lut) never reaches here (handled 8-bit above).
     const bool out_e4m3_quad = (gemmini_state.mx_out_fmt == 0) && !alt_out;
     const bool out_e2m3      = (gemmini_state.mx_out_fmt == 1) && alt_out;
     const bool out_e3m2      = (gemmini_state.mx_out_fmt == 1) && !alt_out;
     if (out_e5m2 || out_e4m3_quad || out_e2m3 || out_e3m2) {
       const int GROUP_OUT = 32;
       const int N_blocks  = N_DIM / GROUP_OUT;
-      // log2_pmax = 0 (_po2 convention) for every nibble/LUT output so a chained requant result normalizes
-      // into [1,2) and stays within the next matmul's accumulator/finder range (was emax = 1<<(e_bits-1)).
+      // log2_pmax = 0 so a chained requant result stays in range
       const int log2_pmax = 0;
       const reg_t scale_dram = gemmini_state.mx_scale_dram;
       for (int m = 0; m < M_DIM; m++) {
@@ -2288,10 +2153,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
           if (scale_dram != 0) {
             p->get_mmu()->store<uint8_t>(scale_dram + (reg_t)bi * M_DIM + m, scale_code);   // block-major [GN][M]
           }
-          // C8.1 scale residency: also write the act-scale window in TRANSPOSED [GN][M] layout
-          // (a_off = block*M + row), so the next matmul reads these as its A-scales in place -- no
-          // DRAM round-trip / SW reload. Runs in the STORE phase (after this matmul's compute has
-          // finished reading the current A-scales), so no read/write race on Spike. Gated flag.
+          // resident: also write the act-scale window transposed [GN][M] for the next matmul
           if (gemmini_state.mx_loop_scale_resident) {
             const size_t a_off_out = (size_t)(1 - gemmini_state.mx_scale_act_sel) * 4096 + (size_t)bi * (size_t)M_DIM + (size_t)m;   // the act half not read
             if (a_off_out >= gemmini_state.mx_scale_a_mem.size())
@@ -2330,8 +2192,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   }
 
   if (actf == 2) {
-    // FP4 ACTIVATION (quad, 2 rows/lane). WEIGHT is quad (nibble, TN=32) OR E4M3-single (direct 8-bit,
-    // TN=16 -> 32x16 dual-throughput tile, mode2). wgt_single = fp8/code0, altfmt0, no weight LUT.
+    // FP4 act (quad, 2 rows/lane) x quad weight or E4M3-single weight
     const bool wgt_single = (wgtf == 0) && !gemmini_state.mx_wgt_altfmt && !gemmini_state.mx_lut_b_loaded;
     const int TM = 2*DIM;
     const int TN = wgt_single ? DIM : 2*DIM;
@@ -2642,7 +2503,7 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
     const size_t spad_block_stride = trans_weight_0132 ?
       krows * kcols * ochs : krows * kcols * kchs;
 
-    // gemmini_extended4_config_ld(out_channels * sizeof(elem_dram_t), MVIN_SCALE_IDENTITY, false, krows * kcols * kchs, 1);
+    // gemmini_extended4_config_ld(out_channels * sizeof(elem_t), MVIN_SCALE_IDENTITY, false, krows * kcols * kchs, 1);
     config(((uint64_t)scale_t_to_scale_t_bits(MVIN_SCALE_IDENTITY) << 32) |
       ((uint64_t)(spad_block_stride) << 16) |
       (1 << 8) |
@@ -2820,7 +2681,7 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
   } else if (output != 0 && !no_pool) {
     auto acc_scale = gemmini_state.acc_shift;
 
-    // gemmini_extended2_config_st(out_channels * sizeof(elem_dram_t), act, scale, pool_stride, pool_size, pool_out_dim, porows, pocols, orows, ocols, pupad, plpad);
+    // gemmini_extended2_config_st(out_channels * sizeof(elem_t), act, scale, pool_stride, pool_size, pool_out_dim, porows, pocols, orows, ocols, pupad, plpad);
     config(
       ((uint64_t)ocols << 56) |
       ((uint64_t)orows << 48) |
@@ -2847,7 +2708,7 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
       }
     }
 
-    // gemmini_extended_config_st(out_channels * sizeof(elem_dram_t), act, scale);
+    // gemmini_extended_config_st(out_channels * sizeof(elem_t), act, scale);
     config(
       (activation << 2) |
       2,
@@ -2922,6 +2783,11 @@ reg_t gemmini_t::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
   if (!gemmini_state.resetted) {
     reset();
   }
+  const auto &st = gemmini_state;
+  if (insn.funct == loop_ws_funct && (((xs2 >> 9) & 1) || st.kmix || st.akmix || st.mx_scales_used || st.loop_ws_A_sc))
+    require_formats();
+  if (insn.funct == mx_load_lut_funct || insn.funct == loop_ws_config_luts_funct) require(features.lut, "LUT");
+  if (insn.funct == vpu_exec_funct || insn.funct == spad_requant_funct) require(features.vpu, "VPU");
   if (perf.on_cmd(p, insn.funct, xs1, xs2)) return 0;   // perf mode: timed, data work skipped (gemmini_perf.cc)
   if (gemmini_state.op_in_progress)
     counter_increment_random();
@@ -2983,7 +2849,7 @@ reg_t gemmini_t::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
     } else {
       loop_ws(xs1, xs2);
     }
-    // every LOOP_WS takes the next LoopMatmul slot; loop-managed scale config is per loop
+    // each LOOP_WS takes the next LoopMatmul slot
     gemmini_state.mx_loop_slot ^= 1;
     gemmini_state.loop_ws_A_sc = gemmini_state.loop_ws_B_sc = 0;
     gemmini_state.loop_ws_A_lut = gemmini_state.loop_ws_B_lut = 0;
@@ -3025,7 +2891,7 @@ reg_t gemmini_t::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
   } else if (insn.funct == spad_requant_funct) {
     spad_requant(xs1, xs2);
   } else if (insn.funct == mx_lut_disable_funct) {
-    gemmini_state.mx_lut_en = 0;   // G1: clear runtime LUT-usage flag
+    gemmini_state.mx_lut_en = 0;
     gemmini_state.mx_lut_a_loaded = 0; gemmini_state.mx_lut_b_loaded = 0;
   } else if (insn.funct == loop_conv_ws_config_1_funct) {
     loop_conv_ws_config_1(xs1, xs2);

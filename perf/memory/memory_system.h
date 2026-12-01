@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "../host/host_cache.h"
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/event_queue.h"
 #include "../sim/port.h"
 #include "../sim/trace.h"
@@ -16,28 +16,17 @@
 
 namespace gperf {
 
-// System bus + L2 + DRAM + the CPU's L1 as seen by probes. Every requester (DMA reader and writer, scale loader,
-// LUT loader) shares the bus request channel in time order: a Get takes one cycle of it, a Put (always a line-sized
-// message, byte-masked when partial; DMA.scala:426-430) line / mem.bus_bytes cycles.
-// L2 (InclusiveCache; its 42 MSHRs never limit these kernels): an LRU set of lines, cold at start. A miss queues on
-// the DRAM channel (one line per line/bandwidth cycles) and later requests to that line wait for the fill. Puts to
-// the same line are handled one at a time (mem.l2_put_serial_cycles); a partial Put to a line the L2 lacks waits for
-// its fill (write-allocate). A line the CPU's L1 holds is probed out first: the L1 takes one probe per
-// mem.probe_cycles, so a burst of Puts to CPU-written lines queues on it (dramloop FSDB).
+// System bus + L2 + DRAM + CPU L1 probes, shared in time order (a Get takes one bus cycle, a Put line / mem.bus_bytes).
 class memory_system_t {
 public:
   memory_system_t(const config_t &c, event_queue_t &eq);
 
-  // A Get issued now. who: trace tag; own_client: the MX scale / LUT loaders' own TileLink client, which does not
-  // share the DMA's crossbar port (measured: their Gets never appear on it), only the L2 and DRAM.
-  // granted(g), if given: the bus accepted the request at g (a TileLink client holds a request until then).
-  // hit_lat >= 0 overrides the hit latency; partial: a sub-line Get, served from the fill's first beat on a miss.
+  // A Get issued now; own_client bypasses the DMA crossbar port, granted(g) fires on bus accept, partial = sub-line Get.
   void read(uint64_t addr, done_t data_back, const char *who = "get", bool own_client = false,
             done_t granted = nullptr, cycle_t hit_lat = -1, bool partial = false);
   void write(uint64_t addr, uint32_t bytes, done_t acked, done_t granted = nullptr);   // a Put issued now
 
-  // The CPU stored to (write) or loaded from [addr, addr+bytes): those lines are now in its L1 (and present in the
-  // inclusive L2; dirty there when written). Returns the core's stall cycles (mem.host_tracking 2), else 0.
+  // The CPU stored / loaded [addr, addr+bytes): the lines enter its L1; returns core stall cycles under host_tracking 2.
   cycle_t host_access(uint64_t addr, uint32_t bytes, bool write);
   cycle_t host_fetch(uint64_t addr, uint32_t bytes);   // an instruction fetch (host_tracking 2 + host.icache)
   uint64_t host_l1_misses() const { return (l1d_ ? l1d_->misses() : 0) + (l1i_ ? l1i_->misses() : 0); }
@@ -69,8 +58,7 @@ private:
   // A Put's turn on its line: not before `earliest` nor the line's previous Put; acked `post` cycles later.
   void put_op(uint64_t line, cycle_t earliest, cycle_t post, done_t acked);
   void ack(cycle_t a, const done_t &acked);
-  // If the CPU's L1 holds `line`, probe it out: done(t) with t = when the L2 has it back (probe slot queueing +
-  // mem.probe_latency); else done(g) at once.
+  // If the CPU's L1 holds `line`, probe it out and call done(t) when the L2 has it back; else done(g) at once.
   void probe(uint64_t line, cycle_t g, bool write, done_t done);
   // mem.host_tracking 2: the CPU's L1 caches (spike's cache_sim_t; never deleted -- its destructor prints stats)
   host_cache_t *l1d_ = nullptr, *l1i_ = nullptr;
@@ -85,8 +73,7 @@ private:
   cycle_t hit_lat_, client_hit_lat_, dram_lat_, ack_lat_, full_ack_lat_, put_beats_, dram_cycles_per_line_,
       put_serial_, fill_secondary_first_, fill_secondary_next_;
   cycle_t refresh_interval_, refresh_cycles_, next_refresh_ = 0;
-  // A DRAM line slot from `earliest`; refresh windows up to there (and a little beyond, where queued slots land) are
-  // claimed first, at a better priority, so the slots wait them out.
+  // A DRAM line slot from `earliest`, after any refresh windows up to there.
   void dram_request(cycle_t earliest, done_t done);
   std::list<uint64_t> lru_;   // front = most recent (fully associative mode, mem.l2_ways = 0)
   // set-associative mode: the lines of each set; a full set evicts a pseudo-random way (as the RTL's LFSR)

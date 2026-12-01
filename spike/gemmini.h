@@ -6,6 +6,8 @@
 #include <random>
 #include <limits>
 #include "gemmini_params.h"
+#include "isa.h"
+#include "gemmini_features.h"
 #include "gemmini_perf.h"
 
 typedef acc_t output_t; // Systolic array output datatype (coming down from PEs, moving into accumulator)
@@ -120,7 +122,7 @@ struct gemmini_state_t
   uint8_t mx_act_fp6d = 0, mx_wgt_fp6d = 0;   // direct FP6 operand (fmt 1, LUT off): bit0 on, bit1 = E2M3 (alt)
   uint8_t mx_fp8_altfmt;   // config_ex rs1 bit 6: activation (and output) sub-format alt select
   uint8_t mx_wgt_altfmt;   // effective weight sub-format alt = mx_fp8_altfmt ^ rs1 bit 31 (per-operand)
-  uint8_t mx_lut_en;       // G1: runtime LUT-usage flag (MX_LOAD_LUT sets, MX_LUT_DISABLE clears, default 0)
+  uint8_t mx_lut_en;       // runtime LUT flag (MX_LOAD_LUT sets, MX_LUT_DISABLE clears, default 0)
   uint8_t mx_lut_a_loaded; // per-operand: an ACTIVATION LUT (sel==1) was loaded -> act is quad (deprojected)
   uint8_t mx_lut_b_loaded; // per-operand: a WEIGHT LUT (sel==0) was loaded -> wgt is quad (deprojected)
 
@@ -137,20 +139,16 @@ struct gemmini_state_t
   bool     mx_loop_reuse_tiled;   // LOOP_WS rs2 bit10: deposit requant output block-tiled (operand layout)
   bool     mx_loop_scale_resident; // LOOP_WS rs2 bit11: write requant output act-scales into mx_scale_a_mem (resident, transposed)
 
-  // Native MX DRAM loop (LOOP_WS with MX scales): loop-managed scales (LOOP_WS_CONFIG_SCALES/_STRIDES), the
-  // LoopMatmul slot that the next LOOP_WS takes (= its scale half), the per-slot A-scale reuse record, and
-  // the BF16 DRAM output target used by deposit_to_spad.
+  // Native MX DRAM loop: loop-managed scales, the next LoopMatmul slot, per-slot A-scale reuse, BF16 DRAM output.
   bool     mx_scales_used;   // an MX scale load happened -> DRAM LOOP_WS runs the MX model
   uint64_t loop_ws_A_sc, loop_ws_B_sc, loop_ws_A_sc_stride, loop_ws_B_sc_stride;
   uint64_t loop_ws_A_lut, loop_ws_B_lut;   // LOOP_WS_CONFIG_LUTS: this loop's act-in / weight codebooks (0 = none)
-  // Mixed-K loop (LOOP_WS_CONFIG_KMIX / KMASK / KMIX_A, consumed by the next LOOP_WS): kmask bit = 1 -> K-block in the
-  // loop's (low-precision) formats; 0 -> plain: B from kmix_B (E4M3-single or direct FP6), A from akmix_A (KMIX_A)
+  // Mixed-K loop: kmask bit 1 = K-block in the loop's formats, 0 = plain (B from kmix_B, A from akmix_A).
   bool kmix = false, akmix = false;
   uint64_t kmix_B = 0, kmix_B_stride = 0, akmix_A = 0, kmask[2] = {0, 0};
   uint8_t kmix_fp6 = 0, akmix_fp6 = 0;     // rs2[63:62] = {direct, alt}
   uint8_t  mx_loop_slot;
-  // LoopMatmul's per-slot a_addr_start / b_addr_end: written by LOOP_WS_CONFIG_SPAD_AB (sticky, not cleared when a
-  // loop retires), reset to the slot's half; a DRAM loop with a / b spad id 0 reads its A / B there
+  // LoopMatmul per-slot a_addr_start / b_addr_end (sticky); a DRAM loop with spad id 0 reads A / B there.
   uint32_t mx_slot_a_start[2], mx_slot_b_end[2];
   bool     mx_asc_valid[2];
   uint64_t mx_asc_addr[2], mx_asc_stride[2];
@@ -163,21 +161,16 @@ struct gemmini_state_t
 
   std::vector<uint8_t> mx_scale_a_mem;
   std::vector<uint8_t> mx_scale_b_mem;
-  // Layout each scale byte was written in: 0 never, 1 single (16-wide), 2 quad (32-wide). The RTL scale memory
-  // (ScaleFactorMem.scala:124-178) picks a write's bank / row bits from the operand's LIVE throughput
-  // (mx_multi_elem / mx_multi_elem_act) and a read's from the throughput at the matmul, so a load issued under the
-  // other format comes back scrambled; Spike stores flat, so it checks the two agree instead.
+  // Layout each scale byte was written in (0 never, 1 single, 2 quad); matmul reads check it matches.
   std::vector<uint8_t> mx_scale_a_tag;
   std::vector<uint8_t> mx_scale_b_tag;
   std::vector<uint16_t> mx_smem;
-  // BF16 C written to the accumulator by an MX loop (C address bit 31): row-major M x N from acc row mx_acc_row.
-  // An acc mvout reads it in the 2x32 layout (one 2*DIM x 2*DIM C block per DIM acc rows, 2 C rows per acc row).
+  // BF16 C an MX loop wrote to the accumulator, row-major from mx_acc_row; acc mvouts read it in the 2x32 layout.
   std::vector<uint16_t> mx_acc_smem;
   bool mx_acc_valid = false, mx_acc_dest = false;
   uint32_t mx_acc_row = 0, mx_acc_M = 0, mx_acc_N = 0;
 
-  // FP6 LUTs: per-row 16 × 6-bit FP6 E3M2 codes (one byte each, low 6 bits).
-  // Indexing: lut_x[lut_idx * 16 + entry] = code.
+  // FP6 LUTs: 16 E3M2 codes per row, one byte each: lut_x[lut_idx * 16 + entry].
   std::vector<uint8_t> mx_lut_a;
   std::vector<uint8_t> mx_lut_b;
   std::vector<uint8_t> mx_lut_c;
@@ -215,7 +208,7 @@ public:
   void loop_ws_config_spad_C(reg_t rs1, reg_t rs2);
   void mxquant_config_mvout(reg_t rs1, reg_t rs2);
   void mx_load_scales(reg_t rs1, reg_t rs2);
-  // operand throughput as the RTL derives it (ExecuteController.scala:191-201): quad iff FP6/FP4, E5M2 or LUT
+  // operand throughput as the RTL derives it: quad iff FP6/FP4, E5M2 or LUT
   bool mx_act_quad() const;
   bool mx_wgt_quad() const;
   void mx_scale_tag(bool wgt, size_t off, size_t n);           // bytes [off, off+n) written in the live layout
@@ -247,66 +240,13 @@ public:
 private:
   gemmini_state_t gemmini_state;
   gemmini_perf_t perf;   // timing model (gemmini_perf.h); mode from $GEMMINI_MODE
+  gemmini_features_t features;
+  int mesh_prod[DIM][2], mesh_acc[DIM][2];   // per mesh row {exp, frac}
+  void require(bool feature, const char *what);
+  void require_formats();
   reg_t cause;
   reg_t aux;
   processor_t* p;
-
-  const unsigned config_funct = 0;
-  const unsigned mvin_funct = 2;
-  const unsigned mvin2_funct = 1;
-  const unsigned mvin3_funct = 14;
-  const unsigned mvout_funct = 3;
-  const unsigned compute_preloaded_funct = 4;
-  const unsigned compute_accumulated_funct = 5;
-  const unsigned preload_funct = 6;
-  const unsigned flush_funct = 7;
-  const unsigned loop_ws_funct = 8;
-  const unsigned loop_ws_config_bounds_funct = 9;
-  const unsigned loop_ws_config_addrs_AB_funct = 10;
-  const unsigned loop_ws_config_addrs_DC_funct = 11;
-  const unsigned loop_ws_config_strides_AB_funct = 12;
-  const unsigned loop_ws_config_strides_DC_funct = 13;
-
-  const unsigned loop_conv_ws_funct = 15;
-  const unsigned loop_conv_ws_config_1_funct = 16;
-  const unsigned loop_conv_ws_config_2_funct = 17;
-  const unsigned loop_conv_ws_config_3_funct = 18;
-  const unsigned loop_conv_ws_config_4_funct = 19;
-  const unsigned loop_conv_ws_config_5_funct = 20;
-  const unsigned loop_conv_ws_config_6_funct = 21;
-
-  const unsigned mvout_spad_funct              = 23;
-  const unsigned loop_ws_config_spad_AB_funct  = 24;
-  const unsigned loop_ws_config_spad_C_funct   = 25;
-  const unsigned mxquant_config_mvout_funct    = 26;
-  const unsigned mx_load_scales_funct          = 27;
-  const unsigned mx_read_smem_funct            = 28;
-  const unsigned mx_load_lut_funct             = 29;
-  const unsigned mx_lut_disable_funct          = 30;
-  const unsigned loop_ws_config_scales_funct   = 31;
-  const unsigned loop_ws_config_scale_strides_funct = 32;
-  const unsigned vpu_exec_funct                = 33;
-  const unsigned spad_requant_funct            = 34;
-  const unsigned loop_ws_config_luts_funct     = 35;
-  const unsigned loop_ws_config_kmix_funct     = 36;
-  const unsigned loop_ws_config_kmask_funct    = 37;
-  const unsigned loop_ws_config_kmix_a_funct   = 39;
-
-  const unsigned fence_funct = 127;
-
-  //==========================================================================
-  // gemmini-cisc opcodes
-  //==========================================================================
-  const unsigned config_cisc_ex_funct        = 10;
-  const unsigned config_addr_AB_funct        = 11;
-  const unsigned config_addr_CD_funct        = 12;
-  const unsigned config_size0_funct          = 13;
-  const unsigned config_size1_funct          = 14;
-  const unsigned config_repeating_bias_funct = 15;
-  const unsigned config_reset_funct          = 16;
-  const unsigned compute_cisc_funct          = 17;
-  const unsigned counter_op_funct            = 126;
-  //==========================================================================
 
   bool debug;
   elem_t apply_activation(elem_t value, enum gemmini_state_t::Activation act);

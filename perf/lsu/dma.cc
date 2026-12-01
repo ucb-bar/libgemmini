@@ -8,7 +8,7 @@ dma_reader_t::dma_reader_t(const config_t &c, event_queue_t &eq, memory_system_t
     : eq_(eq), mem_(mem), sp_(sp), get_bytes_((uint32_t)c.dma_get_bytes),
       max_in_flight_((uint32_t)c.dma_max_in_flight),
       row_bytes_per_cycle_((uint32_t)c.dma_spad_write_bytes_per_cycle),
-      interval_((cycle_t)std::ceil(1.0 / c.dma_gets_per_cycle)), ooo_(c.dma_ooo_free != 0),
+      interval_((cycle_t)std::ceil(1.0 / c.dma_gets_per_cycle)),
       free_lat_((cycle_t)c.dma_free_latency) {}
 
 void dma_reader_t::submit(uint64_t addr, uint32_t rows, uint32_t row_bytes, uint64_t stride, uint32_t spad_row,
@@ -20,7 +20,7 @@ void dma_reader_t::submit(uint64_t addr, uint32_t rows, uint32_t row_bytes, uint
     const uint64_t a0 = addr + (uint64_t)r * stride, a1 = a0 + row_bytes;
     for (uint64_t line = a0 / get_bytes_; line * get_bytes_ < a1; line++) {
       const uint64_t lo = std::max<uint64_t>(line * get_bytes_, a0), hi = std::min<uint64_t>((line + 1) * get_bytes_, a1);
-      to_issue_.push_back({line * get_bytes_, (uint32_t)(hi - lo), spad_row + r, job, false});
+      to_issue_.push_back({line * get_bytes_, (uint32_t)(hi - lo), spad_row + r, job});
     }
   }
   if (to_issue_.size() == first) {   // nothing to read
@@ -30,7 +30,6 @@ void dma_reader_t::submit(uint64_t addr, uint32_t rows, uint32_t row_bytes, uint
     eq_.at(t, [d, t] { d(t); });
     return;
   }
-  to_issue_.back().last = true;
   job_left_[job] = (uint32_t)(to_issue_.size() - first);
   try_issue();
 }
@@ -54,8 +53,7 @@ void dma_reader_t::try_issue() {
     get_t &e = issued_[(size_t)(seq - base_seq_)];
     e.back = t;
     lat_sum_ += (uint64_t)(t - e.sent);
-    if (ooo_) { pack(seq); return; }
-    try_merge();
+    pack(seq);
   }, "get", false, [this, seq](cycle_t gr) {
     issued_[(size_t)(seq - base_seq_)].sent = gr;
     next_issue_ = gr + interval_ - 1;   // gr = the end of the accepted cycle
@@ -63,8 +61,7 @@ void dma_reader_t::try_issue() {
   });
 }
 
-// The beat packer takes responses as they arrive: write the row, free the tracker slot, and complete the job with
-// its last written Get.
+// Beat packer: each response writes its row, frees its tracker slot, and its job completes on its last Get.
 void dma_reader_t::pack(uint64_t seq) {
   const get_t &g = issued_[(size_t)(seq - base_seq_)];
   const cycle_t cycles = (g.useful + row_bytes_per_cycle_ - 1) / row_bytes_per_cycle_;
@@ -81,27 +78,6 @@ void dma_reader_t::pack(uint64_t seq) {
       jobs_.erase(job);
       d(t);
     }
-    try_issue();
-  });
-}
-
-void dma_reader_t::try_merge() {
-  if (merging_ || issued_.empty() || issued_.front().back == NEVER) return;
-  merging_ = true;
-  const get_t &g = issued_.front();
-  const cycle_t cycles = (g.useful + row_bytes_per_cycle_ - 1) / row_bytes_per_cycle_;
-  sp_.write_port(g.spad_row).request(SP_MVIN, eq_.now(), cycles, [this](cycle_t t) {
-    const get_t g = issued_.front();
-    issued_.pop_front();
-    base_seq_++;
-    in_flight_--;
-    merging_ = false;
-    if (g.last) {
-      done_t d = std::move(jobs_[g.job]);
-      jobs_.erase(g.job);
-      d(t);
-    }
-    try_merge();
     try_issue();
   });
 }

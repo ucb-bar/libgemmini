@@ -4,13 +4,12 @@
 #include <cstdint>
 #include <deque>
 
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/types.h"
 
 namespace gperf {
 
-// The RoCC command path from the core to LoopMatmul: frontend.depth commands of buffering, frontend.latency
-// cycles end to end. The core stalls while it is full. LoopMatmul takes the head once it has arrived.
+// RoCC path from core to LoopMatmul: frontend.depth entries, frontend.latency cycles; the core stalls while full.
 struct rocc_cmd_t { unsigned funct; uint64_t rs1, rs2; cycle_t arrival; };
 
 class frontend_t {

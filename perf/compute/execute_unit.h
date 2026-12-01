@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "../memory/accumulator.h"
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/event_queue.h"
 #include "../sim/trace.h"
 #include "../control/reservation_station.h"
@@ -16,14 +16,7 @@
 
 namespace gperf {
 
-// ExecuteController + MeshWithDelays, weight stationary. Commands run in order from an ex.queue_length queue.
-// A compute streams its A rows (DIM, at least mesh.min_rows) through the mesh while the preload paired with it
-// reads the new weights; both read the scratchpad through the bank read ports (priority ex), so two operands
-// in one bank serialise and a VPU stream stalls them. Computes run back to back with no bubble. The results land
-// in the accumulator bank (top priority on its port) from mesh.fill_latency, the last commit at
-// mesh.commit_latency. Every PE mode costs the same cycles per request (quad modes do more MACs in them).
-// The compute's RS entry completes when its rows are fed; the preload's when the results are committed.
-// CONFIG_EX / CONFIG_SCALE_MEM wait until no matmul is in flight.
+// Weight-stationary mesh, in order; compute completes when fed, preload when committed, configs drain the mesh first.
 class execute_unit_t {
 public:
   execute_unit_t(const config_t &c, event_queue_t &eq, scratchpad_t &sp, accumulator_t &acc,
@@ -54,7 +47,6 @@ private:
   size_t queue_len_;
   uint32_t dim_, min_rows_;
   cycle_t issue_lat_, fill_lat_, commit_lat_, drain_extra_, lone_preload_;
-  bool overwrite_blocks_;   // acc.overwrite_blocks_reads
   std::deque<item_t> q_;
   bool busy_now_ = false;          // a tile is feeding or a config is draining
   int tiles_in_flight_ = 0;        // fed, not yet committed

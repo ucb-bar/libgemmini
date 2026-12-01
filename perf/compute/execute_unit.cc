@@ -9,8 +9,7 @@ execute_unit_t::execute_unit_t(const config_t &c, event_queue_t &eq, scratchpad_
     : eq_(eq), sp_(sp), acc_(acc), rs_(rs), queue_len_((size_t)c.ex_queue_length), dim_((uint32_t)c.mesh_dim),
       min_rows_((uint32_t)c.mesh_min_rows), issue_lat_((cycle_t)c.mesh_issue_latency),
       fill_lat_((cycle_t)c.mesh_fill_latency), commit_lat_((cycle_t)c.mesh_commit_latency),
-      drain_extra_((cycle_t)c.mesh_drain_extra), lone_preload_((cycle_t)c.mesh_lone_preload_cycles),
-      overwrite_blocks_(c.acc_overwrite_blocks_reads != 0) {}
+      drain_extra_((cycle_t)c.mesh_drain_extra), lone_preload_((cycle_t)c.mesh_lone_preload_cycles) {}
 
 void execute_unit_t::accept(uint64_t rs_id, ex_cmd_t c) {
   q_.push_back({rs_id, std::move(c)});
@@ -65,10 +64,8 @@ void execute_unit_t::run_tile(const item_t *pre, const item_t &comp) {
   busy_now_ = true;
   uint32_t rows = comp.c.rows ? comp.c.rows : dim_;
   if (rows < min_rows_) rows = min_rows_;
-  // back to back with the previous compute: no bubble; from idle: the spad request -> a_buf latency
   const bool new_weights = pre && !pre->c.b.garbage() && !pre->c.b.is_acc();
-  // back to back with the previous compute: no bubble, the preload rides under it; from idle: the spad request ->
-  // a_buf latency, and new weights go in as their own short mesh request first
+  // back to back: no bubble, the preload rides under it; from idle: spad->a_buf latency, new weights as a short request first
   const bool idle = eq_.now() > last_feed_end_;
   const cycle_t start = !idle ? eq_.now() : eq_.now() + issue_lat_ + (new_weights ? lone_preload_ : 0);
   if (pre) weights_ = pre->c.b;
@@ -84,7 +81,7 @@ void execute_unit_t::run_tile(const item_t *pre, const item_t &comp) {
     rs_.complete(comp_id);
     const cycle_t first_out = t - rows + fill_lat_, commit = t - rows + commit_lat_;
     // an accumulating write reads the bank (read-modify-write) and holds its read port; an overwrite does not
-    if (!c.garbage() && (overwrite_blocks_ || ((c.raw >> 30) & 1)))
+    if (!c.garbage() && ((c.raw >> 30) & 1))
       acc_.port(c.row()).request(ACC_MESH, first_out, rows, [](cycle_t) {});
     tiles_in_flight_++;
     eq_.at(commit, [this, pre_id] {

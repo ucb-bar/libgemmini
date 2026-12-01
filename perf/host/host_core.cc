@@ -98,7 +98,7 @@ double host_core_t::insn(uint64_t pc, uint32_t bits) {
   n_[d.kind]++;
 
   double t = cur_ + 1, pen = 0;
-  if (prev_branch_) {   // the previous instruction was a branch / jump: its penalty, by outcome
+  if (prev_branch_) {   // after a branch / jump: its penalty, by outcome
     if (prev_kind_ == K_BR) pen = pc != prev_next_pc_ ? br_taken_ : br_not_;
     else pen = prev_kind_ == K_JAL ? jal_ : jalr_;
     t += pen;

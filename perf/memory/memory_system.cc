@@ -56,9 +56,7 @@ memory_system_t::memory_system_t(const config_t &c, event_queue_t &eq)
   t_rc_ = (cycle_t)c.mem_dram_rc_cycles;
   open_row_.assign(dram_banks_, UINT64_MAX);
   bank_act_free_.assign(dram_banks_, 0);
-  // Approximation (user: the cache may be approximate): the L1 starts full of lines the model never saw (boot,
-  // code, data), so random replacement evicts some CPU-written lines just as in the RTL -- a full L1 keeps ~66% of a
-  // 32 KB memset vs ~60% measured (dramloop FSDB: 305 of 512 C lines probed). Placeholder ids are never addresses.
+  // The L1 starts full of placeholder lines (never addresses), so random replacement evicts CPU-written lines as the RTL does.
   if (c.mem_host_l1_start_full && !l1d_)
     for (uint32_t s = 0; s < l1_sets_; s++)
       for (uint32_t w = 0; w < l1_ways_; w++) {
@@ -68,8 +66,7 @@ memory_system_t::memory_system_t(const config_t &c, event_queue_t &eq)
       }
 }
 
-// An L1 miss of the (blocking) core: the L2 has the line (hit) or fetches it (DRAM); the inclusive L2 holds it from
-// now on. Fixed stalls -- the core's misses do not take the model's bus / DRAM slots (approximation).
+// A blocking core L1 miss: a fixed stall (L2 hit or DRAM fetch) that takes no bus / DRAM slots; the inclusive L2 keeps the line.
 cycle_t memory_system_t::host_miss(uint64_t line, host_cache_t::result_t r, bool write) {
   if (r == host_cache_t::HIT) return 0;
   cycle_t s = r == host_cache_t::MISS_WRITEBACK ? pen_wb_ : 0;
@@ -143,10 +140,7 @@ bool memory_system_t::take_from_l1(uint64_t line) {
   return true;
 }
 
-// The L2 probes the L1 (mem.probe_issue_latency after taking the request), the L1 serves one probe per
-// mem.probe_cycles, and its ProbeAckData lands mem.probe_latency after the probe went out.
-// Gemmini writing a line the L1 holds probes it out (toN); reading one probes only a dirty (write-permission) copy,
-// which stays as a clean one (toB). host_tracking 1 has no clean/dirty: any held line is probed out.
+// Probe the L1: writes probe the line out (toN), reads probe only a dirty copy (toB); one probe per mem.probe_cycles.
 void memory_system_t::probe(uint64_t line, cycle_t g, bool write, done_t done) {
   if (l1d_) {
     bool dirty = false;
@@ -238,8 +232,7 @@ void memory_system_t::lookup(uint64_t line, cycle_t t, done_t back, cycle_t hit_
   fetch(line, t + miss_detect_);   // the L2 detects the miss before it asks DRAM
 }
 
-// Open-page DDR3, approximately (no refresh, no scheduler reordering): a row hit costs the unloaded latency; a row
-// miss also precharges + activates (row_miss_), not before the bank's previous activate + tRC.
+// Open-page DDR3 (no refresh or reordering): a row miss adds row_miss_, not before the bank's last activate + tRC.
 cycle_t memory_system_t::dram_ready(uint64_t line, cycle_t d) {
   if (!dram_banked_) return d + dram_lat_;
   const uint32_t b = (uint32_t)(line % dram_banks_);
@@ -323,11 +316,7 @@ void memory_system_t::put_op(uint64_t line, cycle_t earliest, cycle_t post, done
   ack(start + post, acked);
 }
 
-// The L2 takes the write (write-allocate). Unloaded acks (512-bit build): a full-line Put mem.full_write_ack_latency
-// after the bus took it; a partial one on a line the L2 holds mem.write_ack_latency; same-line Puts then follow one
-// per mem.l2_put_serial_cycles. A partial Put to a line the L2 lacks fetches it, and every partial Put to that line
-// waits for the fill. A line the CPU's L1 holds is probed out first; the Put acks mem.probe_put_ack_latency after
-// the ProbeAckData.
+// L2 write-allocate: Puts serialize per line, a partial Put to a missing line waits for its fill, L1-held lines are probed first.
 void memory_system_t::write(uint64_t addr, uint32_t bytes, done_t acked, done_t granted) {
   const uint64_t line = addr / line_bytes_;
   const bool full = bytes >= line_bytes_ && addr % line_bytes_ == 0;   // PutFullData vs PutPartialData

@@ -23,9 +23,7 @@ void store_unit_t::config(uint64_t rs1, uint64_t rs2) {
 
 span_t store_unit_t::src_span(const st_cmd_t &c) const {
   const uint32_t blocks = (c.cols + dim_ - 1) / dim_;
-  // the RS's mvout range for a raw mvout, (blocks-1)*DIM + rows from its rs2 (ReservationStation.scala:286-295).
-  // Loop-issued C stores carry their own range (loop_cmd_t::rs_span). The RS's store/mesh stalls come from the
-  // preloads' DIM-row C range spilling over the packed DIM/4-row tiles (13.5).
+  // RS mvout range: (blocks-1)*DIM + rows for a raw mvout; loop C stores carry their own (loop_cmd_t::rs_span).
   return make_span(c.src, (uint64_t)(blocks - 1) * dim_ + c.rows, false);
 }
 
@@ -72,8 +70,7 @@ void store_unit_t::process() {
   }
   reads_ += (uint64_t)reads;
   const uint64_t id = it.id;
-  // The command is done (RS completion, next store may start) when its reads are done and -- for a store to DRAM,
-  // whose short write queues back-pressure the reads -- its Puts have all but write_slack been issued.
+  // Done when its reads finish and, for a DRAM store, all but write_slack of its Puts are issued.
   const bool to_dram = c.kind == st_cmd_t::TO_DRAM;
   // acc -> scratchpad reads are paced by their own writes: a starved write port (VPU writes win) stalls the reads
   const bool paced_spad = !to_dram && c.src.is_acc() && spad_rd_interval_ > 1;
@@ -94,12 +91,9 @@ void store_unit_t::process() {
   const cycle_t beats = (cycle_t)std::ceil((double)c.rows * c.cols * c.out_bytes * c.out_mult / dim_);
   cycle_t paced = 0;
   if (paced_spad) {
-    // acc -> scratchpad: each read waits for the previous result's scratchpad write (one read per interval, or the
-    // result's write beats when it has more -- the FP4 32x32 BF16 tile writes 128 rows from 8 reads); each read's
-    // rows reach the bank spad_lead_ later
+    // acc -> scratchpad: each read waits for the previous result's write; its rows reach the bank spad_lead_ later
     paced = now + 1 + std::max((cycle_t)std::ceil(reads) * spad_rd_interval_, beats);
-    // the reads go out one at a time across the paced window (each waits for an earlier result's write), so a late
-    // read meets whatever holds the bank's read port then (an accumulating mesh write: AccumulatorMem.scala:667)
+    // reads spread across the paced window, so a late read meets whatever holds the bank's read port then
     const uint32_t n = (uint32_t)std::max(1.0, std::ceil(reads));
     const double step = (double)(paced - now - 1) / n;
     auto k = std::make_shared<uint32_t>(0);
@@ -120,9 +114,7 @@ void store_unit_t::process() {
                 [part](cycle_t t) { part(t); }, (uint32_t)slack_);
   } else {
     const uint32_t b0 = sp_.bank_of(c.dst.row()), b1 = sp_.bank_of(c.dst.row() + (uint32_t)(beats ? beats - 1 : 0));
-    // the banks count as pending once the first rows reach write_norm_q (Scratchpad.scala st_in), pend_delay_ later.
-    // pend_ is the RTL's pending register: claims and releases commit at the end of their cycle, so a vector issue
-    // in that cycle sees the previous cycle's set (a release and the next store's claim in one cycle leave no gap).
+    // banks count as pending pend_delay_ after the first rows; claims and releases commit at the end of their cycle
     auto claim = [this, b0, b1] { for (uint32_t b = b0; b <= b1 && b < 32; b++) pend_[b]++; };
     eq_.commit(now + pend_delay_, claim);
     auto released = std::make_shared<bool>(false);
@@ -137,11 +129,7 @@ void store_unit_t::process() {
     port_t &wr = sp_.write_port(c.dst.row());
     const cycle_t lead = spad_lead_, tail = pend_tail_;
     if (paced_spad && beats > lead) {
-      // The reads are paced by the writes. All but the last request (`lead` rows) written = the store's rows have
-      // left write_issue_q: the store is done reading (completion) and its banks stop counting in vpu_pending_banks
-      // (st_out; the last rows wait in the output stage uncounted) `tail` later, after a back-to-back next store has
-      // claimed its own. A VPU op that then issues wins the bank's write port and starves those last rows
-      // (RTL: 655 cycles behind a 1,031-cycle op); a store starved earlier stalls its completion.
+      // all but the last `lead` rows written: the store completes and its banks stop counting as pending `tail` later
       wr.request(SP_REQUANT, data_from, beats - lead, [this, part, release, tail](cycle_t t) {
         last_write_ = cmax(last_write_, t);
         part(t);

@@ -10,8 +10,7 @@ constexpr cycle_t NEVER = INT64_MAX / 4;   // "not known yet" (e.g. a preload be
 
 inline cycle_t cmax(cycle_t a, cycle_t b) { return a > b ? a : b; }
 
-// A range of local rows [lo, hi) that a command reads or writes. Scratchpad and accumulator are separate
-// address spaces (LocalAddr bit 31), kept apart by the top bit of the 64-bit key.
+// Local row range [lo, hi); the key's top bit separates the accumulator and scratchpad address spaces.
 struct span_t {
   uint64_t lo = 0, hi = 0;
   bool valid = false;

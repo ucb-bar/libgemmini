@@ -10,12 +10,7 @@
 
 namespace gperf {
 
-// A resource that serves one requester per cycle: an SRAM bank port, a bus channel, the DRAM channel.
-// A requester asks for `cycles` cycles at a priority (lower wins), not before `earliest`; each cycle goes to the
-// best eligible demand (oldest first on a tie), and a better one preempts a running one the cycle it becomes
-// eligible. Cycles are handed out only as simulated time reaches them, so a demand that arrives later -- with an
-// `earliest` in the future -- still preempts correctly: that is what makes the overlap of shared units exact.
-// done(t) fires at the cycle the last granted cycle ends.
+// A one-requester-per-cycle resource: each cycle goes to the best-priority eligible demand (oldest on ties), with preemption.
 class port_t {
 public:
   port_t(event_queue_t &eq, std::string name) : eq_(eq), name_(std::move(name)) {}

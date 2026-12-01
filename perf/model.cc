@@ -1,11 +1,15 @@
 #include "model.h"
+#include "isa.h"
 
 #include <cstdlib>
 
 namespace gperf {
 
 namespace {
-bool is_loop_cmd(unsigned f) { return (f >= 8 && f <= 13) || f == 24 || f == 25 || f == 31 || f == 32; }
+bool is_loop_cmd(unsigned f) {
+  return (f >= loop_ws_funct && f <= loop_ws_config_strides_DC_funct) || f == loop_ws_config_spad_AB_funct ||
+         f == loop_ws_config_spad_C_funct || f == loop_ws_config_scales_funct || f == loop_ws_config_scale_strides_funct;
+}
 double out_fmt_bytes(unsigned fmt) { return fmt == 3 ? 2.0 : fmt == 0 ? 1.0 : 0.5; }   // BF16 / FP8 / 4-bit codes
 const char *kQueueName[Q_COUNT] = {"ld", "ex", "st", "vec"};
 }  // namespace
@@ -21,14 +25,9 @@ model_t::model_t(const config_t &c)
   rs_.on_done([this](int tag) { loops_.completed(tag); kick_at(eq_.now()); });
   scales_.on_room([this] { kick_at(eq_.now()); });
   if (c.rs_vec_pending_gate) rs_.on_vec_pending([this] { return store_.pending_banks(); });
-  rs_.set_scale_cfg_waits_loads(c.rs_scale_cfg_waits_loads != 0);
   store_.on_acc_hold([this] { return rs_.fp4_sr_waiting() || sreq_.fp4_active(); });
   sreq_.on_done([this] { store_.process(); });
   if (c.mem_host_tracking >= 2 && c.host_icache && c.host_core_model) core_.reset(new host_core_t(c));
-  if (const char *p = getenv("GEMMINI_PERF_REPLAY")) {
-    if (!host_.load_replay(p)) { fprintf(stderr, "gemmini perf: cannot read GEMMINI_PERF_REPLAY=%s\n", p); abort(); }
-    fprintf(stderr, "gemmini perf: replaying host timing from %s\n", p);
-  }
   if (const char *p = getenv("GEMMINI_PERF_TRACE")) {
     trace_ = fopen(p, "w");
     trace_file() = trace_;
@@ -67,15 +66,14 @@ void model_t::kick_at(cycle_t t) {
 
 uint64_t model_t::rs_alloc(rs_cmd_t c) { return rs_.alloc(std::move(c)); }
 
-// The scratchpad banks a range touches (accumulator ranges: none).
-// A preload's C range in the RS: DIM rows from its address, or -- packed MX acc on RTL with the fix -- from the start of
-// its DIM-row group (ReservationStation.scala:302-307).
+// A preload's C range in the RS: DIM rows from its address (packed MX acc: from the start of its DIM-row group).
 span_t model_t::preload_c_span(local_addr_t c) const {
-  if (cfg_.rs_packed_preload_align && !c.garbage() && c.is_acc())
+  if (!c.garbage() && c.is_acc())
     c = local_addr_t{c.raw & ~(uint32_t)(dim_ - 1)};
   return make_span(c, dim_, true);
 }
 
+// The scratchpad banks a range touches (accumulator ranges: none).
 uint32_t model_t::bank_mask(const span_t &s) const {
   if (!s.valid || (s.lo >> 40)) return 0;
   uint32_t m = 0;
@@ -92,7 +90,7 @@ void model_t::step() {
     front_.pop();
     taken_++;
     last_taken_ = now;
-    if (c.funct == 8) loops_.run(c.rs1, c.rs2, now, out_bytes_, cfg_reads_act0_, mx_multi_, mx_multi_act_);
+    if (c.funct == loop_ws_funct) loops_.run(c.rs1, c.rs2, now, out_bytes_, cfg_reads_act0_, mx_multi_, mx_multi_act_);
     else loops_.config(c.funct, c.rs1, c.rs2);
     progress = true;
   }
@@ -100,7 +98,7 @@ void model_t::step() {
   if (last_out_ < now && !loops_.idle() && front_.head_ready(now) && !is_loop_cmd(front_.head().funct) &&
       may_pass(front_.head()) && (passing_ = true, issue_raw(front_.head()))) {
     passing_ = false;
-    if (front_.head().funct == 26) loops_.note_passed_ex();
+    if (front_.head().funct == mxquant_config_mvout_funct) loops_.note_passed_ex();
     loops_.invalidate_scale_reuse();
     front_.pop();
     taken_++;
@@ -133,13 +131,11 @@ void model_t::step() {
   else if (!front_.empty() && front_.head_arrival() > now) kick_at(front_.head_arrival());
 }
 
-// LoopMatmul.scala vec_bypass (VPU config only): VPU_EXEC / BF16 SPAD_REQUANT whose rows miss every configured
-// loop; the next scale config / gated scale load once only stores are left; a spad mvin / config_ld once the loops'
-// loads are issued and its rows miss them.
+// vec_bypass (LoopMatmul.scala): raw VPU/BF16 requant missing loop rows, scale config/load once only stores remain, spad mvin/config_ld once loop loads issued.
 bool model_t::may_pass(const rocc_cmd_t &c) const {
   if (cfg_.vpu_units <= 0) return false;
   const unsigned f = c.funct;
-  if (f == 33) {
+  if (f == vpu_exec_funct) {
     if (!rs_.has_room(Q_VEC)) return false;
     const vpu_t::cmd_t v = vpu_t::decode(c.rs1, c.rs2, ra_field_bits(cfg_));
     span_t s[4] = {make_span(local_addr_t{v.src1}, v.rows, false), make_span(local_addr_t{v.dst}, vpu_t::dst_rows(v), true),
@@ -148,19 +144,19 @@ bool model_t::may_pass(const rocc_cmd_t &c) const {
     for (const auto &x : s) if (loops_.rows_hit(x)) return false;
     return true;
   }
-  if (f == 34) {
+  if (f == spad_requant_funct) {
     if (!rs_.has_room(Q_VEC) || out_bytes_ != 2.0) return false;
     const spad_requant_t::cmd_t s = spad_requant_t::decode(c.rs1, c.rs2, ra_field_bits(cfg_));
     if (loops_.rows_hit(sreq_.read_span(s)) || loops_.rows_hit(sreq_.write_span(s))) return false;
     return !(s.resident && loops_.resident_sr_blocked());
   }
-  if (f == 26 || (f == 27 && ((c.rs2 >> 54) & 1))) {
+  if (f == mxquant_config_mvout_funct || (f == mx_load_scales_funct && ((c.rs2 >> 54) & 1))) {
     if (!loops_.only_stores_left() || out_bytes_ != 2.0) return false;
-    return f != 26 || (loops_.ex_has_room() && rs_.has_room(Q_EX));
+    return f != mxquant_config_mvout_funct || (loops_.ex_has_room() && rs_.has_room(Q_EX));
   }
-  if ((f == 0 && (c.rs1 & 3) == 1) || f == 2) {
+  if ((f == config_funct && (c.rs1 & 3) == 1) || f == mvin_funct) {
     if (!loops_.loads_done() || !rs_.has_room(Q_LD)) return false;
-    if (f == 0) return true;
+    if (f == config_funct) return true;
     const local_addr_t dst{(uint32_t)c.rs2};
     if (dst.is_acc() || dst.garbage()) return false;
     const load_unit_t::mvin_t m{dst, c.rs1, (uint32_t)((c.rs2 >> 48) & 0xFFFF), (uint32_t)((c.rs2 >> 32) & 0xFFFF), 0, 0};
@@ -177,8 +173,7 @@ bool model_t::issue_loop(const loop_cmd_t &c) {
       rs_cmd_t pre;
       pre.q = Q_EX;
       pre.a = make_span(c.b, dim_, false);
-      // the RS's view of the C rows: c_rows (DIM) from the tile's address, although a single-throughput tile
-      // occupies DIM/4 accumulator rows -- so it overlaps the next tiles too (ReservationStation.scala:250-299)
+      // the RS sees DIM C rows even though a single-throughput tile uses DIM/4, so it overlaps the next tiles
       pre.b = preload_c_span(c.c);
       pre.tag = LC_EX;
       pre.what = "loop_preload";
@@ -226,7 +221,6 @@ bool model_t::issue_loop(const loop_cmd_t &c) {
       r.tag = LC_EX;
       r.what = "loop_scale_cfg";
       r.scale_cfg_act0 = c.half == 0;
-      r.scale_cfg = true;   // managed config of act half 1 skips the SR order (:492)
       r.unit_has_room = [this] { return exec_.has_room(); };
       const int h = c.half;
       const bool reuse = c.a_reuse;
@@ -296,11 +290,10 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
                     std::function<void(uint64_t)> start) {
     if (!rs_.has_room(q)) return false;
     rs_cmd_t r;
-    // a CONFIG_SCALE_MEM that bypassed the loops counts in their ex utilization until it completes (:1440-1446)
-    if (passing_ && f == 26) r.tag = LC_EX;
-    if (f == 3) r.sr_ordered_store = true;   // raw mvout
-    if (f == 26) r.scale_cfg = true;
-    if (f == 26) r.scale_cfg_act0 = !(((rs2 >> 17) & 1) && ((rs1 >> 60) & 1) && !((rs1 >> 63) & 1));
+    // a CONFIG_SCALE_MEM that bypassed the loops counts in their ex utilization until it completes
+    if (passing_ && f == mxquant_config_mvout_funct) r.tag = LC_EX;
+    if (f == mvout_funct) r.sr_ordered_store = true;   // raw mvout
+    if (f == mxquant_config_mvout_funct) r.scale_cfg_act0 = !(((rs2 >> 17) & 1) && ((rs1 >> 60) & 1) && !((rs1 >> 63) & 1));
     r.q = q;
     r.a = a;
     r.b = b;
@@ -313,14 +306,13 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
   };
   const span_t none;
   switch (f) {
-    case 0: {   // CONFIG
+    case config_funct: {
       const unsigned type = rs1 & 3;
       if (type == 0) {
         if (!rs_.has_room(Q_EX)) return false;
         if (!((rs1 >> 7) & 1)) {
           out_bytes_ = out_fmt_bytes((rs1 >> 14) & 3);
-          // mx_multi_elem(_act), ExecuteController.scala:177-187: an FP6/FP4 (format != 0) or E5M2 (altfmt) weight /
-          // activation is quad. The LUT-enabled E4M3 quad case is not modelled (the VPU presets have no LUT).
+          // mx_multi_elem(_act): an FP6/FP4 (format != 0) or E5M2 (altfmt) weight / activation is quad
           const uint32_t wfmt = (rs1 >> 12) & 3, afmt = (rs1 >> 10) & 3, alt = (rs1 >> 6) & 1;
           const uint32_t walt = alt ^ ((rs1 >> 31) & 1);
           mx_multi_ = wfmt != 0 || walt;
@@ -336,14 +328,14 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
         return rs_cmd(Q_LD, none, none, true, "config_ld", nullptr, [this, rs1, rs2](uint64_t) { load_.config(rs1, rs2); });
       return rs_cmd(Q_ST, none, none, true, "config_st", nullptr, [this, rs1, rs2](uint64_t) { store_.config(rs1, rs2); });
     }
-    case 1: case 2: case 14: {   // MVIN2 / MVIN / MVIN3
-      const int state = f == 2 ? 0 : f == 1 ? 1 : 2;
+    case mvin2_funct: case mvin_funct: case mvin3_funct: {
+      const int state = f == mvin_funct ? 0 : f == mvin2_funct ? 1 : 2;
       const load_unit_t::mvin_t m{local_addr_t{(uint32_t)rs2}, rs1, (uint32_t)((rs2 >> 48) & 0xFFFF),
                                   (uint32_t)((rs2 >> 32) & 0xFFFF), state, 0};
       return rs_cmd(Q_LD, load_.dst_span(m), none, false, "mvin", [this] { return load_.has_room(); },
                     [this, m](uint64_t id) { load_.accept(id, m); });
     }
-    case 3: {   // MVOUT
+    case mvout_funct: {
       store_unit_t::st_cmd_t s;
       s.kind = store_unit_t::st_cmd_t::TO_DRAM;
       s.src = local_addr_t{(uint32_t)rs2};
@@ -354,7 +346,7 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
       return rs_cmd(Q_ST, store_.src_span(s), none, false, "mvout", [this] { return store_.has_room(); },
                     [this, s](uint64_t id) { store_.accept(id, s); });
     }
-    case 6: {   // PRELOAD (raw): the ex unit pairs it with the next COMPUTE
+    case preload_funct: {   // raw: the ex unit pairs it with the next COMPUTE
       execute_unit_t::ex_cmd_t e;
       e.kind = execute_unit_t::ex_cmd_t::PRELOAD;
       e.b = local_addr_t{(uint32_t)rs1};
@@ -362,7 +354,7 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
       return rs_cmd(Q_EX, make_span(e.b, dim_, false), preload_c_span(e.c), false, "preload",
                     [this] { return exec_.has_room(); }, [this, e](uint64_t id) { exec_.accept(id, e); });
     }
-    case 4: case 5: {   // COMPUTE
+    case compute_preloaded_funct: case compute_accumulated_funct: {
       execute_unit_t::ex_cmd_t e;
       e.kind = execute_unit_t::ex_cmd_t::COMPUTE;
       e.a = local_addr_t{(uint32_t)rs1};
@@ -370,10 +362,10 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
       return rs_cmd(Q_EX, make_span(e.a, e.rows ? e.rows : dim_, false), none, false, "compute",
                     [this] { return exec_.has_room(); }, [this, e](uint64_t id) { exec_.accept(id, e); });
     }
-    case 26: {  // CONFIG_SCALE_MEM: an ex-queue config that drains the mesh (ExecuteController.scala:798-827)
+    case mxquant_config_mvout_funct: {  // CONFIG_SCALE_MEM: an ex-queue config that drains the mesh
       const int act = (rs1 >> 60) & 1, wgt = (rs1 >> 61) & 1;
       const bool wait = (rs2 >> 16) & 1, managed = (rs2 >> 17) & 1, reuse = (rs2 >> 18) & 1;
-      cfg_reads_act0_ = !(managed && act == 1 && !((rs1 >> 63) & 1));   // ReservationStation.scala:470
+      cfg_reads_act0_ = !(managed && act == 1 && !((rs1 >> 63) & 1));
       return rs_cmd(Q_EX, none, none, true, "config_scale_mem", [this] { return exec_.has_room(); },
                     [this, act, wgt, wait, managed, reuse](uint64_t id) {
                       execute_unit_t::ex_cmd_t e;
@@ -390,7 +382,7 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
                       exec_.accept(id, e);
                     });
     }
-    case 27: {  // MX_LOAD_SCALES: to the scale loader, not the RS
+    case mx_load_scales_funct: {  // to the scale loader, not the RS
       if (!scales_.has_room()) return false;
       const uint64_t addr = rs1 & 0xFFFFFFFFFFULL, pitch = (rs1 >> 40) & 0xFFFFFF;
       const uint32_t len = (uint32_t)(rs2 & 0xFFFFFFFFu);
@@ -400,13 +392,13 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
       scales_.submit({addr, len, rows, pitch ? pitch : len, sel, half, (bool)((rs2 >> 54) & 1)});
       return true;
     }
-    case 29:    // MX_LOAD_LUT: one at a time; the stream waits until it is done
+    case mx_load_lut_funct:    // one at a time; the stream waits until it is done
       luts_.load(rs1, (uint32_t)(rs2 & 0xFFFFFFFFu), (uint32_t)((rs2 >> 34) & 0x3F),
                  [this](cycle_t t) { kick_at(t); });
       return true;
-    case 7: case 22: case 30: case 126:   // FLUSH, CLKGATE_EN, MX_LUT_DISABLE, COUNTER_OP: retire in the Controller
+    case flush_funct: case clkgate_en_funct: case mx_lut_disable_funct: case counter_op_funct:   // retire in the Controller
       return true;
-    case 33: {  // VPU_EXEC: src1 / src2 read, dst / dst2 written (exact footprints, ReservationStation.scala)
+    case vpu_exec_funct: {  // src1 / src2 read, dst / dst2 written (exact footprints, ReservationStation.scala)
       if (!rs_.has_room(Q_VEC)) return false;
       const vpu_t::cmd_t v = vpu_t::decode(rs1, rs2, ra_field_bits(cfg_));
       rs_cmd_t r;
@@ -424,7 +416,7 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
       rs_alloc(std::move(r));
       return true;
     }
-    case 34: {  // SPAD_REQUANT
+    case spad_requant_funct: {
       if (!rs_.has_room(Q_VEC)) return false;
       const spad_requant_t::cmd_t s = spad_requant_t::decode(rs1, rs2, ra_field_bits(cfg_));
       rs_cmd_t r;
@@ -451,12 +443,7 @@ bool model_t::issue_raw(const rocc_cmd_t &cmd) {
 
 void model_t::command(unsigned f, uint64_t rs1, uint64_t rs2, uint64_t instret, bool xd) {
   cmds_++;
-  cycle_t offered = host_.now(instret);
-  if (host_.replaying()) {
-    const cycle_t r = host_.replay_next(host_t::R_ROCC);
-    offered = r >= 0 ? r : eq_.now();
-    xd = false;   // the RTL time already includes the core's wait
-  }
+  const cycle_t offered = host_.now(instret);
   eq_.advance_to(offered);
   while (front_.full() && eq_.step()) {}   // the core stalls until the path has room
   const cycle_t t = cmax(offered, eq_.now());
@@ -472,28 +459,13 @@ void model_t::command(unsigned f, uint64_t rs1, uint64_t rs2, uint64_t instret, 
 }
 
 cycle_t model_t::rdcycle(uint64_t instret) {
-  cycle_t t = host_.now(instret);
-  if (host_.replaying()) {
-    const cycle_t r = host_.replay_next(host_t::R_RDCYCLE);
-    if (r >= 0) t = r;
-  }
+  const cycle_t t = host_.now(instret);
   trace_ev("rdcycle", t);
   return t;
 }
 
 void model_t::fence(uint64_t instret) {
   fences_++;
-  if (host_.replaying()) {   // run to idle; compare with the RTL's retire cycle when Gemmini had work
-    const cycle_t r = host_.replay_fence(cmds_);
-    eq_.run_all();
-    if (r >= 0 && cmds_ > cmds_at_fence_) {
-      fence_cmp_.push_back({r, busy_until() + (cycle_t)cfg_.host_fence_cycles});
-      if (trace_) fprintf(trace_, "fence_cmp,%lld,%lld\n", (long long)r, (long long)fence_cmp_.back().model);
-    }
-    cmds_at_fence_ = cmds_;
-    if (r >= 0) eq_.advance_to(r);
-    return;
-  }
   eq_.advance_to(host_.now(instret));
   const cycle_t offered = host_.now(instret);
   eq_.run_all();   // the core waits for Gemmini to go idle (its busy signal, not the L2's background work)
@@ -504,8 +476,7 @@ void model_t::fence(uint64_t instret) {
             (long long)host_.now(instret));
 }
 
-// When Gemmini's busy signal last dropped (Controller.scala io.busy): RS entries, Put acks, scale / LUT loads,
-// the requantizer's scratchpad writes. L2 / DRAM background work (fills, write-backs) is not part of it.
+// When io.busy last dropped: RS entries, Put acks, scale/LUT loads, requant writes (not L2/DRAM background work).
 cycle_t model_t::busy_until() const {
   cycle_t t = rs_.last_complete();
   t = cmax(t, mem_.last_ack());
@@ -520,8 +491,7 @@ void model_t::finish() {
   check_stuck("end of program");
 }
 
-// With no events left, Gemmini must be idle; anything still queued means the model deadlocked (a modelling bug,
-// never a property of the hardware). Report it loudly, once.
+// With no events left anything still queued is a model deadlock (a modelling bug); report it once.
 void model_t::check_stuck(const char *where) {
   if (front_.empty() && loops_.idle() && rs_.idle()) return;
   if (stuck_reported_) return;
@@ -534,7 +504,7 @@ void model_t::check_stuck(const char *where) {
 void model_t::report(FILE *f) const {
   fprintf(f, "gemmini perf [%s]: %llu commands, %llu loops, %llu fences; last activity %lld; host stalled %lld "
              "cycles; %llu events\n",
-          cfg_.preset.c_str(), (unsigned long long)cmds_, (unsigned long long)loops_.loops_run(),
+          cfg_.name.c_str(), (unsigned long long)cmds_, (unsigned long long)loops_.loops_run(),
           (unsigned long long)fences_, (long long)eq_.last_activity(), (long long)host_.stall_cycles(),
           (unsigned long long)eq_.events());
   fprintf(f, "  mesh: %llu tiles, %llu busy cycles; VPU: %llu commands\n", (unsigned long long)exec_.tiles(),
@@ -566,20 +536,6 @@ void model_t::report(FILE *f) const {
   for (uint32_t b = 0; b < acc_.banks(); b++)
     fprintf(f, " acc%u %llu", b, (unsigned long long)acc_.bank(b).busy_cycles());
   fprintf(f, "\n");
-  if (!fence_cmp_.empty()) {
-    fprintf(f, "  replay: fences after Gemmini work -- RTL retire vs model idle (+fence), and per-phase error:\n");
-    cycle_t prev = 0;
-    for (const auto &c : fence_cmp_) {
-      const cycle_t rtl_len = prev ? c.rtl - prev : 0, model_len = prev ? c.model - prev : 0;
-      fprintf(f, "    rtl %10lld  model %10lld  diff %+6lld", (long long)c.rtl, (long long)c.model,
-              (long long)(c.model - c.rtl));
-      if (prev && rtl_len > 0)
-        fprintf(f, "   phase rtl %7lld model %7lld (%+.1f%%)", (long long)rtl_len, (long long)model_len,
-                100.0 * (double)(model_len - rtl_len) / (double)rtl_len);
-      fprintf(f, "\n");
-      prev = c.rtl;
-    }
-  }
   for (const auto &u : unmodelled_)
     fprintf(f, "  not modelled: %s x%llu\n", u.first.c_str(), (unsigned long long)u.second);
 }

@@ -5,7 +5,7 @@
 #include <functional>
 #include <memory>
 
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/event_queue.h"
 #include "../control/reservation_station.h"
 #include "../memory/scratchpad.h"
@@ -13,10 +13,7 @@
 
 namespace gperf {
 
-// SPAD_REQUANT (SpadRequant.scala): a BF16 M x N tile in the scratchpad -> E4M3 codes + E8M0 scales, one at a
-// time. Each 32-element block reads 4 rows and writes 2, at the lowest priority on both bank ports, about
-// sreq.cycles_per_block per block; sreq.fixed_cycles covers the start wait and the scale flush.
-// Not calibrated yet (perf_model_plan.md step 5).
+// SPAD_REQUANT: BF16 spad tile -> E4M3 + E8M0 scales, sreq.cycles_per_block per block plus sreq.fixed_cycles; uncalibrated.
 class spad_requant_t {
 public:
   spad_requant_t(const config_t &c, event_queue_t &eq, scratchpad_t &sp, reservation_station_t &rs)
@@ -30,9 +27,7 @@ public:
             (uint32_t)((rs2 >> 16) & 0xFFFF), (bool)((rs1 >> (2 * f)) & 1), (bool)((rs1 >> (2 * f + 1)) & 1),
             (bool)((rs2 >> 32) & 1)};
   }
-  // exact footprints as the RS computes them (SpadRequantRows, R = spad row bytes, 16 at DIM 16): BF16 source
-  // M*N*2/R rows, E4M3 destination M*N/R rows (M padded to R when tiled); FP4: two codes a byte, M*N/(2R) rows (M
-  // padded to 2R)
+  // RS footprints (R = spad row bytes): BF16 source M*N*2/R rows, E4M3 dest M*N/R rows, FP4 dest M*N/(2R) rows
   span_t read_span(const cmd_t &c) const { return make_span(local_addr_t{c.src}, (uint64_t)c.M * c.N * 2 / row_, false); }
   span_t write_span(const cmd_t &c) const {
     const uint32_t pad = (c.fp4 ? 2 * row_ : row_) - 1;
@@ -48,8 +43,7 @@ public:
     fp4_ = c.fp4;
     const uint64_t blocks = (uint64_t)c.M * c.N / 32;
     const cycle_t now = eq_.now();
-    // reads pace the blocks (64/R rows each, per_block_ cycles); the 32/R written rows per block trail them
-    // (E4M3; the RTL's 4-bit output writes 16/R a block -- not modelled yet, plan 14.2)
+    // reads pace the blocks (64/R rows each); the 32/R E4M3 rows written per block trail them (4-bit output not modelled)
     auto left = std::make_shared<int>(2);
     auto part = [this, rs_id, left](cycle_t t) {
       if (--*left > 0) return;

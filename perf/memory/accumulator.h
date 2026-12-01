@@ -5,16 +5,14 @@
 #include <deque>
 #include <string>
 
-#include "../params/config.h"
+#include "perf_config.h"
 #include "../sim/event_queue.h"
 #include "../sim/port.h"
 #include "../sim/types.h"
 
 namespace gperf {
 
-// Accumulator banking: the double buffer. One port per bank; the mesh's accumulate writes always win, and a
-// store's reads only use the cycles in between (AccumulatorMem.scala:667-672). So stores of loop n overlap loop
-// n+1's compute exactly when the two use different banks -- what alternating the loop C bases buys.
+// Accumulator double buffer: one port per bank, mesh writes win, so stores overlap the next loop only on other banks.
 enum acc_prio_t { ACC_MESH = 0, ACC_STORE = 1 };
 
 class accumulator_t {

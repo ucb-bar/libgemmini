@@ -22,7 +22,7 @@
 #include "memory/accumulator.h"
 #include "memory/memory_system.h"
 #include "memory/scratchpad.h"
-#include "params/config.h"
+#include "perf_config.h"
 #include "sim/event_queue.h"
 #include "sim/trace.h"
 #include "sim/types.h"
@@ -31,12 +31,7 @@
 
 namespace gperf {
 
-// The whole accelerator, event driven. The host side (spike) calls command() / fence() at the core's current
-// cycle; before anything happens at that cycle, the simulation runs every event before it. Inside, the command
-// stream works one cycle at a time: the front end delivers commands to LoopMatmul; each cycle one command leaves
-// LoopMatmul (a loop-unrolled one, or the front end's head once no loop is configured) into the reservation
-// station or a Controller-side unit; the RS issues to the units; the units share the scratchpad / accumulator
-// bank ports and the memory system through priority-arbitrated ports.
+// The whole accelerator, event driven: front end -> LoopMatmul (one command out per cycle) -> RS -> units sharing arbitrated ports.
 class model_t {
 public:
   explicit model_t(const config_t &c);
@@ -48,7 +43,7 @@ public:
   cycle_t now(uint64_t instret) const { return host_.now(instret); }
   cycle_t rdcycle(uint64_t instret);   // the program reads the cycle counter (marked in the trace)
 
-  // The CPU's own memory traffic (spike memtracer): its L1 misses stall the CPU clock (mem.host_tracking 2).
+  // CPU memory traffic (spike memtracer): its L1 misses stall the CPU clock (mem.host_tracking 2).
   void host_store(uint64_t addr, uint32_t bytes) { const cycle_t s = mem_.host_access(addr, bytes, true); host_.add_stall(s); host_data_stall(s); }
   void host_load(uint64_t addr, uint32_t bytes) { const cycle_t s = mem_.host_access(addr, bytes, false); host_.add_stall(s); host_data_stall(s); }
   // An executed instruction (fetch trace): its I$ miss, then the pipeline model (host.core_model).
@@ -114,11 +109,8 @@ private:
   uint64_t step_ev_ = 0;
 
   uint64_t cmds_ = 0, fences_ = 0;
-  struct fence_cmp_t { cycle_t rtl, model; };   // replay: RTL fence retire vs model idle, for fences that waited
-  std::vector<fence_cmp_t> fence_cmp_;
-  uint64_t cmds_at_fence_ = 0;
   uint64_t taken_ = 0;           // commands LoopMatmul has taken from the front end
-  cycle_t last_taken_ = 0;       // ... and when the latest one was taken
+  cycle_t last_taken_ = 0;       // cycle of the latest take
   std::map<std::string, uint64_t> unmodelled_;
   FILE *trace_ = nullptr;
 };
