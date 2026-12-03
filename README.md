@@ -3,7 +3,7 @@ MxGemmini Spike Model
 
 libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructions, with an optional cycle-level timing model.
 
-**Hardware.** One library, `libgemmini.so`, models any hardware described by a YAML file: `GEMMINI_PARAMS=<file>.yaml spike --extension=mxgemmini`. The file sets the mesh size (`dim`, 8 to 64), the type (`mx`, or `bf16` for the non-MX baseline) and the keys below; without a file everything is on.
+**Hardware.** One library, `libgemmini.so`, models any hardware described by a YAML file: `GEMMINI_PARAMS=<file>.yaml spike --extension=mxgemmini`. The file sets the mesh size (`dim`, 8 to 64), the type (`mx`, or `bf16` for the non-MX baseline) and the keys below.
 
 | Key | Values |
 |---|---|
@@ -13,9 +13,8 @@ libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructi
 | `mesh_precision` | per mesh row product / accumulator float, e.g. `{rows: 0-7, prod: e4m3, acc: e4m4}` |
 | `perf` | timing parameters from `config/perf_config.h` |
 
-*An instruction that needs something the file leaves out stops with an error naming it.*
 
-**Features**
+**This model matches the gemmini RTL, and therefore it supports:**
 - PE mode: chosen at run time from the operand formats and the LUT instructions, as in the RTL.
 - Modes: `GEMMINI_MODE=func` (default) runs the math, `perf` the timing, `both` the two.
 - Timing: `fence` and `rdcycle` see modelled cycles.
