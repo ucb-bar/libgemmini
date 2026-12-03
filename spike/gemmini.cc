@@ -396,7 +396,7 @@ void gemmini_t<Tr>::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
             if constexpr (Tr::is_float) {
               dprintf("%f ", gemmini_state.spad.at(spad_row).at(spad_col));
             } else {
-              dprintf("%d", gemmini_state.spad.at(spad_row).at(spad_col));
+              dprintf("%d ", gemmini_state.spad.at(spad_row).at(spad_col));
             }
         }
       }
@@ -2599,7 +2599,7 @@ void gemmini_t<Tr>::loop_conv_ws(reg_t rs1, reg_t rs2) {
 
             auto w = weights + ((krow*kernel_dim*in_channels + kcol*in_channels + kch) * weight_stride + och)*sizeof(elem_dram_t);
             if (dw) {
-              w = (weights + krow * kernel_dim + kcol)*sizeof(elem_dram_t);
+              w = weights + (krow * kernel_dim + kcol)*sizeof(elem_dram_t);
             } else if (trans_weight_1203) {
               w = weights + ((kch * kernel_dim * kernel_dim  + krow * kernel_dim + kcol) * out_channels + och)*sizeof(elem_dram_t);
             } else if (trans_weight_0132) {
