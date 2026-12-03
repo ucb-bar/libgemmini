@@ -1,4 +1,7 @@
 dim: 16
 type: bf16
+spad_kib: 256                  # scratchpad capacity, in spad_banks banks
+spad_banks: 4
+acc_kib: 64                    # accumulator capacity
 mesh_precision:                # per mesh row: product / accumulator float eXmY
   - {rows: 0-15,  prod: e8m7, acc: e8m7}

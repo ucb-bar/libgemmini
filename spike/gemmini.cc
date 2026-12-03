@@ -153,6 +153,14 @@ void gemmini_t<Tr>::reset() {
   acc_rows = Tr::bf16 ? 64 * 1024 / (dim * 4) : 1024;   // BF16: 64 KB FP32 accumulator
   // DIM <= 8: the tests place b_base at 32768 rows, so the scratchpad must be at least that big
   sp_rows = 4 * (dim <= 8 ? 8192 : 4096);
+  // a params file's memories: scratchpad rows of DIM elements, accumulator rows of DIM 8-byte (MX) / FP32 (BF16) values
+  if (cfg.spad_kib) sp_rows = cfg.spad_kib * 1024 / (dim * elem_bytes);
+  if (cfg.acc_kib) acc_rows = cfg.acc_kib * 1024 / (dim * (Tr::bf16 ? 4 : 8));
+  if ((sp_rows & (sp_rows - 1)) || (acc_rows & (acc_rows - 1))) {
+    fprintf(stderr, "gemmini: %s: spad_kib / acc_kib give %d spad / %d acc rows, not powers of 2\n", cfg.where().c_str(),
+            sp_rows, acc_rows);
+    exit(1);
+  }
   max_block_len = MAX_BYTES / (dim * elem_bytes);
   max_block_len_acc = MAX_BYTES / (dim * 4);
   vpu_lanes = dim * elem_bytes / 2;

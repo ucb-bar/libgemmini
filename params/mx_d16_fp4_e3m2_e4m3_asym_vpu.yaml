@@ -1,5 +1,8 @@
 dim: 16
 type: mx
+spad_kib: 256                  # scratchpad capacity, in spad_banks banks
+spad_banks: 4
+acc_kib: 64                    # accumulator capacity
 formats: [fp4, e3m2, e4m3]
 dual_throughput: []
 features: [asym, vpu]

@@ -52,6 +52,10 @@ config_t config_t::from_env() {
   c.mesh_dim = f.dim;
   if (!f.vpu) { c.vpu_units = 0; c.rs_ld_entries = 8; }   // ConfigsMx.scala vpu()
   if (c.mesh_dim != 16) c.acc_banks = 1;                   // ConfigsMx.scala mesh()
+  if (f.spad_kib) c.spad_capacity_kib = f.spad_kib;
+  if (f.spad_banks) c.spad_banks = f.spad_banks;
+  if (f.acc_kib) c.acc_capacity_kib = f.acc_kib;
+  if (f.acc_banks) c.acc_banks = f.acc_banks;
   for (const auto &[k, v] : f.perf)
     if (!c.set(k, v)) { fprintf(stderr, "gemmini perf: %s: unknown parameter '%s'\n", f.where().c_str(), k.c_str()); abort(); }
 
