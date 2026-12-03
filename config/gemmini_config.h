@@ -17,8 +17,9 @@ struct gemmini_config_t {
   std::string path;                                    // the YAML file, empty for the defaults
   int dim = 16;
   bool bf16 = false;                                   // type: bf16 (non-MX BF16 baseline) or mx
-  unsigned formats = F_FP4 | F_E3M2 | F_E2M3 | F_E4M3 | F_E5M2;
-  bool lut = true, vpu = true, asym = true;            // asym: act and weight significand widths may differ
+  unsigned formats[2] = {31, 31};                      // MX formats of the activation / weight operand
+  bool quad[2] = {true, true};                         // E4M3/E2M3 operand at 2 per lane via its LUT (PE modes 9-13)
+  bool lut = true, vpu = true, asym = true;            // asym: PE modes for differing act / weight widths
   std::vector<std::array<int, 4>> precision;           // per mesh row {prod exp, frac, acc exp, frac}; empty: default
   std::vector<std::pair<std::string, double>> perf;    // perf_config.h parameters
 
@@ -60,6 +61,7 @@ struct gemmini_config_t {
     c.path = path;
 
     std::string line, sec;
+    bool both_set = false, side_set = false;
     while (std::getline(in, line)) {
       ln++;
       const bool indented = !line.empty() && (line[0] == ' ' || line[0] == '\t');
@@ -75,15 +77,25 @@ struct gemmini_config_t {
           if (val != "mx" && val != "bf16") fail("type: mx or bf16");
           c.bf16 = val == "bf16";
         }
-        else if (sec == "formats" || sec == "features") {
+        else if (sec == "formats" || sec == "act_formats" || sec == "wgt_formats" || sec == "quad" || sec == "features") {
           if (val.size() < 2 || val.front() != '[' || val.back() != ']') fail(sec + ": expected [a, b, ...]");
-          if (sec == "formats") c.formats = 0; else c.lut = c.vpu = c.asym = false;
+          const bool fmt = sec != "quad" && sec != "features";
+          const int side = sec == "act_formats" ? 0 : sec == "wgt_formats" ? 1 : -1;
+          (sec == "formats" ? both_set : side_set) |= fmt;
+          if (both_set && side_set) fail("use formats or act_formats / wgt_formats, not both");
+          if (fmt) { if (side != 1) c.formats[0] = 0; if (side != 0) c.formats[1] = 0; }
+          else if (sec == "quad") c.quad[0] = c.quad[1] = false;
+          else c.lut = c.vpu = c.asym = false;
           for (const std::string &t : split(val.substr(1, val.size() - 2), ',')) {
-            if (sec == "formats") {
+            if (fmt) {
               int i = 0;
               while (i < 5 && t != mx_format_names[i]) i++;
               if (i == 5) fail("unknown format '" + t + "' (fp4 e3m2 e2m3 e4m3 e5m2)");
-              c.formats |= 1u << i;
+              if (side != 1) c.formats[0] |= 1u << i;
+              if (side != 0) c.formats[1] |= 1u << i;
+            } else if (sec == "quad") {
+              if (t != "act" && t != "wgt") fail("unknown quad operand '" + t + "' (act wgt)");
+              c.quad[t == "wgt"] = true;
             } else {
               bool *b = t == "lut" ? &c.lut : t == "vpu" ? &c.vpu : t == "asym" ? &c.asym : nullptr;
               if (!b) fail("unknown feature '" + t + "' (lut vpu asym)");
@@ -114,6 +126,7 @@ struct gemmini_config_t {
         c.perf.emplace_back(trim(s.substr(0, colon)), atof(s.substr(colon + 1).c_str()));
       } else fail("unexpected indented line");
     }
+    if ((c.quad[0] || c.quad[1]) && !c.lut) { ln = 0; fail("quad needs the lut feature"); }
     if (c.dim < 8 || c.dim > 64 || (c.dim & (c.dim - 1))) { ln = 0; fail("dim: a power of 2 from 8 to 64"); }
     for (size_t r = 0; r < c.precision.size(); r++)
       if (c.precision[r][0] < 0) { ln = 0; fail("mesh_precision: row " + std::to_string(r) + " missing"); }

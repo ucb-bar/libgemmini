@@ -268,7 +268,7 @@ private:
   unsigned spad_ra_f = 14;          // VPU / requant spad row-address field width (RTL VpuCmd.fieldW)
   std::vector<std::array<int, 2>> mesh_prod, mesh_acc;   // per mesh row {exp, frac}
   void require(bool feature, const std::string &what);
-  void require_format(unsigned f);
+  void require_format(int side, unsigned f);
   void require_formats();
   reg_t cause;
   reg_t aux;

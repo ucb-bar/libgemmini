@@ -183,25 +183,55 @@ static unsigned mx_format(unsigned fmt, bool alt) {
 static int mx_sig_width(unsigned f) { return f == F_FP4 ? 2 : f & (F_E3M2 | F_E5M2) ? 3 : 4; }
 static const char *mx_format_name(unsigned f) { return mx_format_names[__builtin_ctz(f)]; }
 
+static const char *const mx_side[] = {"act", "wgt"};
+
 template <class Tr>
-void gemmini_t<Tr>::require_format(unsigned f) {
-  require(cfg.formats & f, std::string("format ") + mx_format_name(f));
+void gemmini_t<Tr>::require_format(int side, unsigned f) {
+  require(cfg.formats[side] & f, std::string(mx_side[side]) + " format " + mx_format_name(f));
 }
 
-// operand formats of the MX matmul about to run; asym = act and weight significand widths differ
+// PE mode the RTL picks (mxgen requiredPEMode, quad-single build): significand widths of the operands as held (direct
+// FP6 runs as E4M3-single) and each operand's runtime LUT enable (MX_LOAD_LUT sel, loop LUTs; MX_LUT_DISABLE clears)
+static int mx_pe_mode(int sa, int sw, bool la, bool lw) {
+  if (sa == 4 && sw == 4) return la && lw ? 9 : la ? 12 : lw ? 13 : 8;
+  if (la && sa == 4 && (sw == 2 || sw == 3)) return 10;
+  if (lw && sw == 4 && (sa == 2 || sa == 3)) return 11;
+  return (sa - 2) * 3 + (sw - 2);   // modes 0-8 by (act, wgt) significand width
+}
+
+// operands of the MX matmul about to run: formats per side, then the PE mode against quad / asym
 template <class Tr>
 void gemmini_t<Tr>::require_formats() {
   const auto &st = gemmini_state;
-  unsigned ops[2][2] = {};
+  struct op_t { unsigned f = 0, held = 0; bool lut = false; };   // format, format as held by the PE
+  op_t ops[2][2];   // [act, wgt][loop operand, K-mix plain block]
   for (int w = 0; w < 2; w++) {
-    const uint8_t fp6d = w ? st.mx_wgt_fp6d : st.mx_act_fp6d, kmix = w ? st.kmix_fp6 : st.akmix_fp6;
-    ops[w][0] = fp6d ? mx_format(1, fp6d & 2) : mx_format(w ? st.mx_wgt_fmt : st.mx_act_fmt, w ? st.mx_wgt_altfmt : st.mx_fp8_altfmt);
-    if (kmix) ops[w][1] = mx_format(1, kmix & 1);
-    for (unsigned f : ops[w]) if (f) require_format(f);
+    const uint8_t fp6d = w ? st.mx_wgt_fp6d : st.mx_act_fp6d, fmt = w ? st.mx_wgt_fmt : st.mx_act_fmt;
+    const bool alt = w ? st.mx_wgt_altfmt : st.mx_fp8_altfmt;
+    op_t &o = ops[w][0];
+    o.f = fp6d ? mx_format(1, fp6d & 2) : mx_format(fmt, alt);
+    o.held = fp6d ? F_E4M3 : o.f;
+    o.lut = (w ? st.mx_lut_b_loaded : st.mx_lut_a_loaded) || (w ? st.loop_ws_B_lut : st.loop_ws_A_lut) != 0;
+    if (w ? st.kmix : st.akmix) {   // plain K-blocks: E4M3-single or direct FP6, no LUT
+      const uint8_t k6 = w ? st.kmix_fp6 : st.akmix_fp6;
+      ops[w][1].f = (k6 & 2) ? mx_format(1, k6 & 1) : F_E4M3;
+      ops[w][1].held = F_E4M3;
+    }
+    for (const op_t &x : ops[w]) if (x.f) require_format(w, x.f);
   }
-  for (unsigned a : ops[0]) for (unsigned b : ops[1])
-    if (a && b && mx_sig_width(a) != mx_sig_width(b))
-      require(cfg.asym, std::string("feature asym (") + mx_format_name(a) + " x " + mx_format_name(b) + ")");
+  auto name = [](const op_t &x, bool q) { return std::string(mx_format_name(x.f)) + (q ? " quad" : ""); };
+  for (int k = 0; k < 2; k++) {   // K-blocks pair act and weight of the same kind
+    if (k && !ops[0][1].f && !ops[1][1].f) break;
+    const op_t &a = ops[0][k].f ? ops[0][k] : ops[0][0], &b = ops[1][k].f ? ops[1][k] : ops[1][0];
+    if (!a.f || !b.f) continue;
+    const int sa = mx_sig_width(a.held), sw = mx_sig_width(b.held);
+    const int m = mx_pe_mode(sa, sw, a.lut, b.lut);
+    const bool qa = m == 9 || m == 10 || m == 12, qw = m == 9 || m == 11 || m == 13;
+    if (qa) require(cfg.quad[0], "act quad (" + name(a, true) + ", PE mode " + std::to_string(m) + ")");
+    if (qw) require(cfg.quad[1], "wgt quad (" + name(b, true) + ", PE mode " + std::to_string(m) + ")");
+    if (m != 0 && m != 4 && m != 8 && m != 9)
+      require(cfg.asym, "feature asym (" + name(a, qa) + " x " + name(b, qw) + ", PE mode " + std::to_string(m) + ")");
+  }
 }
 
 template <class Tr>
@@ -606,11 +636,14 @@ void gemmini_t<Tr>::config(reg_t rs1, reg_t rs2) {
       gemmini_state.mx_out_fmt = (rs1 >> 14) & 0x3;
       const bool fp6 = gemmini_state.mx_act_fp6d || gemmini_state.mx_wgt_fp6d || gemmini_state.mx_act_fmt == 1 ||
                        gemmini_state.mx_wgt_fmt == 1 || gemmini_state.mx_out_fmt == 1;
-      if (gemmini_state.mx_act_fp6d) require_format(mx_format(1, gemmini_state.mx_act_fp6d & 2));
-      if (gemmini_state.mx_wgt_fp6d) require_format(mx_format(1, gemmini_state.mx_wgt_fp6d & 2));
-      if (gemmini_state.mx_act_fmt == 1) require_format(mx_format(1, gemmini_state.mx_fp8_altfmt));
-      if (gemmini_state.mx_wgt_fmt == 1) require_format(mx_format(1, gemmini_state.mx_wgt_altfmt));
-      if (gemmini_state.mx_out_fmt == 1) require_format(mx_format(1, (rs1 >> 6) & 1));
+      if (gemmini_state.mx_act_fp6d) require_format(0, mx_format(1, gemmini_state.mx_act_fp6d & 2));
+      if (gemmini_state.mx_wgt_fp6d) require_format(1, mx_format(1, gemmini_state.mx_wgt_fp6d & 2));
+      if (gemmini_state.mx_act_fmt == 1) require_format(0, mx_format(1, gemmini_state.mx_fp8_altfmt));
+      if (gemmini_state.mx_wgt_fmt == 1) require_format(1, mx_format(1, gemmini_state.mx_wgt_altfmt));
+      if (gemmini_state.mx_out_fmt == 1) {   // requant output: in either operand list
+        const unsigned f = mx_format(1, (rs1 >> 6) & 1);
+        require((cfg.formats[0] | cfg.formats[1]) & f, std::string("format ") + mx_format_name(f));
+      }
       if (fp6 && ul) require(cfg.lut, "feature lut (quad-rate FP6)");
     }
 
