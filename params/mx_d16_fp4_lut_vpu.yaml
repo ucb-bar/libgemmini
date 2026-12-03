@@ -1,6 +1,7 @@
-# MxNoFp8GemminiRocketConfig (mx.mxNoFp8)
 dim: 16
-features: [fp4, fp6, lut, vpu]
+type: mx
+formats: [fp4]
+features: [lut, vpu]
 mesh_precision:                # per mesh row: product / accumulator float eXmY
   - {rows: 0-7,   prod: e4m3, acc: e4m4}
   - {rows: 8-9,   prod: e4m3, acc: e4m5}

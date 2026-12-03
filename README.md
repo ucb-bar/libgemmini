@@ -3,22 +3,20 @@ MxGemmini Spike Model
 
 libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructions, with an optional cycle-level timing model of the accelerator and its memory system.
 
-**Configs.** Each RTL config in `chipyard/GemminiConfigs.scala` (gemmini) has a file `configs/<config>.yaml` with its mesh size, formats and units, per-row mesh precision and timing parameters. Select it with `GEMMINI_CONFIG=<config>` (default: `MxGemminiRocketConfig`) and the `--extension` for its mesh: `gemmini` (16×16), `gemmini_dim8`, `gemmini_dim32` or `gemmini_bf16_dim{8,16,32}`.
+**Hardware parameters.** A YAML file describes the hardware: mesh size (`dim`: a power of 2 from 8 to 64; 8, 16 and 32 are checked against RTL), type (`mx`, or `bf16` for the non-MX BF16 baseline: BF16 PEs, FP32 acc, VPU, no MX formats), MX formats, features, per-row mesh precision and timing parameters. One library, `libgemmini.so`, runs any file without a rebuild: `GEMMINI_PARAMS=<path>.yaml spike --extension=mxgemmini` (`--extension=gemmini` is the same model). Without a file every format and feature is on. RTL configs are meant to be generated from these files, so a file describes hardware that can be built.
 
-| Feature | Enables |
+| Key | Values |
 |---|---|
-| `fp8` | E4M3 / E5M2 operands and outputs |
-| `fp4` | E2M1 operands and outputs |
-| `fp6` | E3M2 / E2M3 operands and outputs, single rate (widened to E4M3) |
-| `lut` | quad-rate FP6 / FP8 through the QuantLut (`MX_LOAD_LUT`) |
-| `vpu` | `VPU_EXEC` and `SPAD_REQUANT` |
+| `formats` | `fp4`, `e3m2`, `e2m3`, `e4m3`, `e5m2`: the MX operand formats |
+| `features` | `lut` (QuantLut, quad-rate FP6 / FP8), `vpu` (`VPU_EXEC`, `SPAD_REQUANT`), `asym` (act and weight significand widths may differ, e.g. E4M3 × FP4) |
 
-*Values of the `features` list; an instruction that needs a missing feature stops with an error.*
+*An instruction that needs a format or feature the file leaves out stops with an error naming it.*
 
 ```yaml
-# MxE4M3OnlyGemminiRocketConfig (mx.mxE4M3Only, 128-bit system bus)
 dim: 16
-features: [fp8, lut, vpu]
+type: mx
+formats: [e4m3]
+features: [lut, vpu]
 mesh_precision:                # per mesh row: product / accumulator float eXmY
   - {rows: 0-7,   prod: e4m3, acc: e4m4}
   - {rows: 8-9,   prod: e4m3, acc: e4m5}
@@ -29,26 +27,22 @@ perf:                          # config/perf_config.h parameters
 ```
 
 **Features**
-- Precision: `mesh_precision` sets each mesh row's product and accumulator format, as `ConfigsMx.scala` does.
+- Precision: `mesh_precision` sets each mesh row's product and accumulator format.
+- Asym: significand widths are FP4 2, E3M2 / E5M2 3, E4M3 / E2M3 4; E4M3 × E2M3 needs no `asym`, E4M3 × FP4 does.
 - Modes: `GEMMINI_MODE=func` (default) runs the math only, `perf` the timing only, `both` the two together.
 - Timing: `fence` and `rdcycle` see modelled cycles, so a kernel's own cycle counts are the model's.
-- Parameters: hardware configuration in `config/perf_config.h`, measured latencies in `config/perf_measured.h`; a config's `perf` section sets any of them.
-- Overrides: `GEMMINI_CONFIG=<path>.yaml` loads any file, `GEMMINI_PERF_SET="rs.ex_entries=8,mem.dram_latency=30"` changes parameters, and `GEMMINI_PERF_DUMP_CONFIG=1` prints the result.
+- Parameters: timing parameters in `config/perf_config.h`, measured latencies in `config/perf_measured.h`; a file's `perf` section sets any of them.
+- Overrides: `GEMMINI_PERF_SET="rs.ex_entries=8,mem.dram_latency=30"` changes parameters, and `GEMMINI_PERF_DUMP_CONFIG=1` prints the result.
 
-**Examples** (`configs/`)
-
-| `GEMMINI_CONFIG` | `--extension` |
-|---|---|
-| `MxGemminiRocketConfig` | `gemmini` |
-| `MxNoLutGemminiRocketConfig` | `gemmini` |
-| `MxE4M3OnlyGemminiRocketConfig` | `gemmini` |
-| `MxDim32AllGemminiRocketConfig` | `gemmini_dim32` |
-| `MxE4M3Fp4E3M2LutBf16Dim32GemminiBoomBw2IF128Config` | `gemmini_dim32` |
-| `BF16Dim16GemminiRocketConfig` | `gemmini_bf16_dim16` |
+**Examples** (`params/`, named by their parameters)
+- `mx_d16_fp4_e3m2_e4m3_lut_vpu.yaml`: 16×16, FP4 + E3M2 + E4M3, QuantLut, VPU
+- `mx_d16_allfmt_asym_lut_vpu_bus128.yaml`: all five formats in any act × weight pair, 128-bit system bus
+- `mx_d32_fp4_e3m2_e4m3_asym_lut_vpu_bf16pe_acc2_if128.yaml`: 32×32, BF16 PE arithmetic, 2 acc banks, 128 reads in flight
+- `bf16_d16.yaml`: 16×16 BF16 baseline, no MX
 
 ```shell
 make && make install
-GEMMINI_CONFIG=MxE4M3OnlyGemminiRocketConfig GEMMINI_MODE=both spike --extension=gemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
+GEMMINI_PARAMS=params/mx_d16_e4m3_lut_vpu_bus128.yaml GEMMINI_MODE=both spike --extension=mxgemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
 ```
 
 Gemmini Spike ISA Functional Model Extensions

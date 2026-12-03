@@ -1,12 +1,5 @@
 #include "gemmini.h"
 #include "mx_fp_math.h"
-#if defined(GEMMINI_BF16)
-#define VPU_LANES GEMMINI_DIM   // one spad row = DIM BF16 elements
-#elif defined(GEMMINI_DIM) && GEMMINI_DIM == 8
-#define VPU_LANES 4   // one 8-byte DIM=8 spad row
-#elif defined(GEMMINI_DIM) && GEMMINI_DIM == 32
-#define VPU_LANES 16  // one 32-byte DIM=32 spad row
-#endif
 #include "../../gemmini-rocc-tests/include/vpu_ref.h"   // bit-exact VPU reference (shared with the tests)
 #include <riscv/mmu.h>
 #include <riscv/trap.h>
@@ -22,27 +15,17 @@
 
 using namespace std;
 
-// Extension name: gemmini (DIM 16) or gemmini_dim<N>; plain BF16 Gemmini: gemmini_bf16_dim<N>
-#ifdef GEMMINI_BF16
-#if GEMMINI_DIM == 32
-REGISTER_EXTENSION(gemmini_bf16_dim32, []() { return new gemmini_t; })
-#elif GEMMINI_DIM == 8
-REGISTER_EXTENSION(gemmini_bf16_dim8, []() { return new gemmini_t; })
-#else
-REGISTER_EXTENSION(gemmini_bf16_dim16, []() { return new gemmini_t; })
-#endif
-#elif GEMMINI_DIM == 32
-REGISTER_EXTENSION(gemmini_dim32, []() { return new gemmini_t; })
-#elif GEMMINI_DIM == 8
-REGISTER_EXTENSION(gemmini_dim8, []() { return new gemmini_t; })
-#else
-REGISTER_EXTENSION(gemmini, []() { return new gemmini_t; })
-#endif
+// one model for all hardware: GEMMINI_PARAMS's type picks the element types, its dim and memory sizes are read at reset
+static extension_t *make_gemmini() {
+  if (gemmini_config_t::get().bf16) return new gemmini_t<bf16_types>;
+  return new gemmini_t<int8_types>;
+}
+REGISTER_EXTENSION(gemmini, make_gemmini)     // master's name
+REGISTER_EXTENSION(mxgemmini, make_gemmini)
 
 #define dprintf(...) { if (p->get_log_commits_enabled()) printf(__VA_ARGS__); }
 
-#ifdef GEMMINI_BF16
-// Plain BF16: RNE float -> BF16 keeping -0 and quieting NaNs, as hardfloat RecFNToRecFN (unlike mx::f32_to_bf16_rne).
+// BF16 baseline: RNE float -> BF16 keeping -0 and quieting NaNs, as hardfloat RecFNToRecFN (unlike mx::f32_to_bf16_rne).
 static uint16_t f32_to_bf16_bits(float x) {
   uint32_t u;
   memcpy(&u, &x, sizeof(u));
@@ -84,9 +67,9 @@ static float bf16_fma(float a, float b, float c) {
   fesetround(mode);
   return round_to_bf16(sf);
 }
-#endif
 
-void gemmini_state_t::reset()
+template <class Tr>
+void gemmini_arch_state<Tr>::reset(int dim, int sp_rows, int acc_rows)
 {
   enable = true;
   // mode = OS;
@@ -100,13 +83,13 @@ void gemmini_state_t::reset()
   // load_shrunk = false;
 
   spad.clear();
-  spad.resize(sp_matrices*DIM, std::vector<elem_t>(DIM, 0));
+  spad.resize(sp_rows, std::vector<elem_t>(dim, 0));
 
   pe_state.clear();
-  pe_state.resize(DIM, std::vector<acc_t>(DIM));
+  pe_state.resize(dim, std::vector<acc_t>(dim));
 
   accumulator.clear();
-  accumulator.resize(accum_rows, std::vector<acc_t>(DIM, 0));
+  accumulator.resize(acc_rows, std::vector<acc_t>(dim, 0));
 
   // cisc reset
   a_addr = b_addr = c_addr = d_addr = 0;
@@ -141,8 +124,8 @@ void gemmini_state_t::reset()
   loop_ws_A_lut = loop_ws_B_lut = 0;
   mx_loop_slot = 0;
   for (int i = 0; i < 2; i++) {
-    mx_slot_a_start[i] = (uint32_t)(i * (BANK_NUM * BANK_ROWS) / 2);
-    mx_slot_b_end[i] = (uint32_t)((i + 1) * (BANK_NUM * BANK_ROWS) / 2);
+    mx_slot_a_start[i] = (uint32_t)(i * sp_rows / 2);
+    mx_slot_b_end[i] = (uint32_t)((i + 1) * sp_rows / 2);
   }
   mx_asc_valid[0] = mx_asc_valid[1] = false;
   mx_dram_C = mx_dram_C_stride = 0;
@@ -151,7 +134,7 @@ void gemmini_state_t::reset()
   mx_scale_b_mem.clear(); mx_scale_b_mem.resize(8192, 0x7f);
   mx_scale_a_tag.assign(8192, 0);
   mx_scale_b_tag.assign(8192, 0);
-  mx_smem.clear(); mx_smem.resize(sp_matrices * DIM * 16, 0);
+  mx_smem.clear(); mx_smem.resize(sp_rows * 16, 0);
   mx_lut_a.clear(); mx_lut_a.resize(2048 * 16, 0);
   mx_lut_b.clear(); mx_lut_b.resize(2048 * 16, 0);
   mx_lut_c.clear(); mx_lut_c.resize(2048 * 16, 0);
@@ -159,44 +142,71 @@ void gemmini_state_t::reset()
   resetted = true;
 
   printf("Gemmini extension configured with:\n");
-  printf("    dim = %u\n", DIM);
+  printf("    dim = %u\n", dim);
 }
 
-void gemmini_t::reset() {
-  gemmini_state.reset();
-  perf.reset();
+template <class Tr>
+void gemmini_t<Tr>::reset() {
   cfg = gemmini_config_t::get();
-  if (cfg.dim && cfg.dim != DIM) {
-    fprintf(stderr, "gemmini: config %s is dim %d, this extension is DIM %d\n", cfg.name.c_str(), cfg.dim, DIM); exit(1);
+  dim = cfg.dim;
+  const int elem_bytes = sizeof(elem_dram_t);
+  acc_rows = Tr::bf16 ? 64 * 1024 / (dim * 4) : 1024;   // BF16: 64 KB FP32 accumulator
+  // DIM <= 8: the tests place b_base at 32768 rows, so the scratchpad must be at least that big
+  sp_rows = 4 * (dim <= 8 ? 8192 : 4096);
+  max_block_len = MAX_BYTES / (dim * elem_bytes);
+  max_block_len_acc = MAX_BYTES / (dim * 4);
+  vpu_lanes = dim * elem_bytes / 2;
+  // max(14, log2 spad rows); a BF16 spad has 256 KB / (2*DIM) <= 16384 rows
+  spad_ra_f = !Tr::bf16 && sp_rows > 16384 ? 15 : 14;
+  if (!cfg.precision.empty() && (int)cfg.precision.size() != dim) {
+    fprintf(stderr, "gemmini: %s: mesh_precision needs %d rows\n", cfg.where().c_str(), dim); exit(1);
   }
-  if (!cfg.precision.empty() && (int)cfg.precision.size() != DIM) {
-    fprintf(stderr, "gemmini: config %s: mesh_precision needs %d rows\n", cfg.name.c_str(), DIM); exit(1);
-  }
-  default_mesh_precision(mesh_prod, mesh_acc);
+  mesh_prod.assign(dim, {0, 0}); mesh_acc.assign(dim, {0, 0});
+  default_mesh_precision(Tr::bf16, dim, mesh_prod.data(), mesh_acc.data());
   for (size_t r = 0; r < cfg.precision.size(); r++) {
     mesh_prod[r][0] = cfg.precision[r][0]; mesh_prod[r][1] = cfg.precision[r][1];
     mesh_acc[r][0] = cfg.precision[r][2]; mesh_acc[r][1] = cfg.precision[r][3];
   }
+  gemmini_state.reset(dim, sp_rows, acc_rows);
+  perf.reset();
 }
 
-void gemmini_t::require(bool feature, const char *what) {
-  if (!feature) { fprintf(stderr, "gemmini: %s is not in config %s\n", what, cfg.name.c_str()); exit(1); }
+template <class Tr>
+void gemmini_t<Tr>::require(bool feature, const std::string &what) {
+  if (!feature) { fprintf(stderr, "gemmini: %s is not enabled in %s\n", what.c_str(), cfg.where().c_str()); exit(1); }
 }
 
-// operand formats of the MX matmul about to run
-void gemmini_t::require_formats() {
+// exact MX format: fmt 0 = E4M3 / E5M2, 1 = E3M2 / E2M3, 2 = FP4; alt picks the second
+static unsigned mx_format(unsigned fmt, bool alt) {
+  return fmt == 3 ? 0 : fmt == 2 ? F_FP4 : fmt == 1 ? (alt ? F_E2M3 : F_E3M2) : (alt ? F_E5M2 : F_E4M3);
+}
+static int mx_sig_width(unsigned f) { return f == F_FP4 ? 2 : f & (F_E3M2 | F_E5M2) ? 3 : 4; }
+static const char *mx_format_name(unsigned f) { return mx_format_names[__builtin_ctz(f)]; }
+
+template <class Tr>
+void gemmini_t<Tr>::require_format(unsigned f) {
+  require(cfg.formats & f, std::string("format ") + mx_format_name(f));
+}
+
+// operand formats of the MX matmul about to run; asym = act and weight significand widths differ
+template <class Tr>
+void gemmini_t<Tr>::require_formats() {
   const auto &st = gemmini_state;
+  unsigned ops[2][2] = {};
   for (int w = 0; w < 2; w++) {
-    const uint8_t f = w ? st.mx_wgt_fmt : st.mx_act_fmt, fp6d = w ? st.mx_wgt_fp6d : st.mx_act_fp6d;
-    if (f == 0) require(fp6d ? cfg.fp6 : cfg.fp8, fp6d ? "FP6" : "FP8");
-    if (f == 1) require(cfg.fp6, "FP6");
-    if (f == 2) require(cfg.fp4, "FP4");
+    const uint8_t fp6d = w ? st.mx_wgt_fp6d : st.mx_act_fp6d, kmix = w ? st.kmix_fp6 : st.akmix_fp6;
+    ops[w][0] = fp6d ? mx_format(1, fp6d & 2) : mx_format(w ? st.mx_wgt_fmt : st.mx_act_fmt, w ? st.mx_wgt_altfmt : st.mx_fp8_altfmt);
+    if (kmix) ops[w][1] = mx_format(1, kmix & 1);
+    for (unsigned f : ops[w]) if (f) require_format(f);
   }
-  if (st.kmix_fp6 || st.akmix_fp6) require(cfg.fp6, "FP6");
+  for (unsigned a : ops[0]) for (unsigned b : ops[1])
+    if (a && b && mx_sig_width(a) != mx_sig_width(b))
+      require(cfg.asym, std::string("feature asym (") + mx_format_name(a) + " x " + mx_format_name(b) + ")");
 }
 
+template <class Tr>
 template <class T>
-T gemmini_t::read_from_dram(reg_t addr) {
+T gemmini_t<Tr>::read_from_dram(reg_t addr) {
   T value = 0;
   for (size_t byte_idx = 0; byte_idx < sizeof(T); ++byte_idx) {
     value |= p->get_mmu()->load<uint8_t>(addr + byte_idx) << (byte_idx*8);
@@ -210,9 +220,10 @@ matrix_zeroes(reg_t rows, reg_t cols) {
   return new std::vector<std::vector<T>>(rows, std::vector<T>(cols, 0));
 }
 
+template <class Tr>
 template <class T>
 std::vector<std::vector<T>> *
-gemmini_t::read_matrix_from_dram(reg_t addr, reg_t rows, reg_t cols,
+gemmini_t<Tr>::read_matrix_from_dram(reg_t addr, reg_t rows, reg_t cols,
                                   bool zeroable, bool repeating_bias) {
   // Read and return Matrix of size `rows*cols` from address `addr` in main
   // memory
@@ -236,18 +247,19 @@ gemmini_t::read_matrix_from_dram(reg_t addr, reg_t rows, reg_t cols,
     auto const dram_row_addr = addr + ii*sizeof(T)*cols;
     for (size_t j = 0; j < cols; j++) {
       auto const dram_byte_addr = dram_row_addr + j*sizeof(T);
-#ifdef ELEM_T_IS_FLOAT
-      result->at(i).at(j) = elem_t_bits_to_elem_t(gemmini_t::read_from_dram<elem_t_bits>(dram_byte_addr));
-#else
-      result->at(i).at(j) = gemmini_t::read_from_dram<elem_t>(dram_byte_addr);
-#endif
+      if constexpr (Tr::is_float) {
+        result->at(i).at(j) = elem_t_bits_to_elem_t(gemmini_t::read_from_dram<elem_t_bits>(dram_byte_addr));
+      } else {
+        result->at(i).at(j) = gemmini_t::read_from_dram<elem_t>(dram_byte_addr);
+      }
     }
   }
   return result;
 }
 
+template <class Tr>
 template <class T>
-void gemmini_t::write_to_dram(reg_t addr, T data) {
+void gemmini_t<Tr>::write_to_dram(reg_t addr, T data) {
   for (size_t byte_idx = 0; byte_idx < sizeof(T); ++byte_idx) {
     p->get_mmu()->store<uint8_t>(addr + byte_idx, (data >> (byte_idx*8)) & 0xFF);
   }
@@ -255,7 +267,8 @@ void gemmini_t::write_to_dram(reg_t addr, T data) {
 
 // Move a gemmini block from DRAM at dram_addr (byte addr) to
 // the scratchpad/accumulator at sp_addr (gemmini-row addressed)
-void gemmini_t::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
+template <class Tr>
+void gemmini_t<Tr>::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
   bool const accumulator = (sp_addr >> 31) & 0x1;
   bool const accumulate = (sp_addr >> 30) & 0x1;
   auto const base_row_addr = (sp_addr & 0x1FFFFFFF); // Strip accumulator addressing bits [31:29]
@@ -278,8 +291,8 @@ void gemmini_t::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
     auto const dram_row_addr = dram_addr + row*load_stride;
 
     for (size_t col = 0; col < cols; ++col) {
-      const size_t block = col / DIM;
-      const size_t spad_col = col % DIM;
+      const size_t block = col / dim;
+      const size_t spad_col = col % dim;
       const size_t spad_row = base_row_addr + row + block*load_block_stride;
 
       for (size_t pixel = 0; pixel < pixels_per_row && pixel <= spad_row; pixel++) {
@@ -292,21 +305,19 @@ void gemmini_t::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
             if (is_zeros) {
               value = 0;
             } else if (!load_shrunk) {
-#ifdef ELEM_T_IS_FLOAT
-              value = acc_t_bits_to_acc_t(read_from_dram<acc_t_bits>(dram_byte_addr));
-#else
-              value = read_from_dram<acc_t>(dram_byte_addr);
-#endif
+              if constexpr (Tr::is_float) {
+                value = acc_t_bits_to_acc_t(read_from_dram<acc_t_bits>(dram_byte_addr));
+              } else {
+                value = read_from_dram<acc_t>(dram_byte_addr);
+              }
 
-#ifdef HAS_MVIN_ACC_SCALE
               value = mvin_scale_acc(value, load_scale);
-#endif
             } else {
-#ifdef ELEM_T_IS_FLOAT
-              value = elem_t_bits_to_elem_t(read_from_dram<elem_t_bits>(dram_byte_addr));
-#else
-              value = read_from_dram<elem_t>(dram_byte_addr);
-#endif
+              if constexpr (Tr::is_float) {
+                value = elem_t_bits_to_elem_t(read_from_dram<elem_t_bits>(dram_byte_addr));
+              } else {
+                value = read_from_dram<elem_t>(dram_byte_addr);
+              }
 
 #ifdef HAS_MVIN_SCALE
               value = mvin_scale(value, load_scale);
@@ -319,11 +330,11 @@ void gemmini_t::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
               gemmini_state.accumulator.at(spad_row - pixel).at(spad_col + pixel*cols) = value;
             }
 
-#ifdef ELEM_T_IS_FLOAT
-            dprintf("%f ", gemmini_state.accumulator.at(spad_row).at(spad_col));
-#else
-            dprintf("%d ", gemmini_state.accumulator.at(spad_row).at(spad_col));
-#endif
+            if constexpr (Tr::is_float) {
+              dprintf("%f ", gemmini_state.accumulator.at(spad_row).at(spad_col));
+            } else {
+              dprintf("%d ", gemmini_state.accumulator.at(spad_row).at(spad_col));
+            }
         } else {
             auto const dram_byte_addr = dram_row_addr + col*sizeof(elem_dram_t);
 
@@ -331,27 +342,27 @@ void gemmini_t::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
             if (is_zeros) {
               value = 0;
             } else {
-#ifdef ELEM_T_IS_FLOAT
-              value = elem_t_bits_to_elem_t(read_from_dram<elem_t_bits>(dram_byte_addr));
-#else
-              value = read_from_dram<elem_t>(dram_byte_addr);
-#endif
+              if constexpr (Tr::is_float) {
+                value = elem_t_bits_to_elem_t(read_from_dram<elem_t_bits>(dram_byte_addr));
+              } else {
+                value = read_from_dram<elem_t>(dram_byte_addr);
+              }
 
 #ifdef HAS_MVIN_SCALE
               value = mvin_scale(value, load_scale);
 #endif
-#ifdef GEMMINI_BF16
-              value = round_to_bf16(value);   // the spad holds BF16
-#endif
+              if constexpr (Tr::bf16) {
+                value = round_to_bf16(value);   // the spad holds BF16
+              }
             }
 
             gemmini_state.spad.at(spad_row - pixel).at(spad_col + pixel * cols) = value;
 
-#ifdef ELEM_T_IS_FLOAT
-            dprintf("%f ", gemmini_state.spad.at(spad_row).at(spad_col));
-#else
-            dprintf("%d", gemmini_state.spad.at(spad_row).at(spad_col));
-#endif
+            if constexpr (Tr::is_float) {
+              dprintf("%f ", gemmini_state.spad.at(spad_row).at(spad_col));
+            } else {
+              dprintf("%d", gemmini_state.spad.at(spad_row).at(spad_col));
+            }
         }
       }
     }
@@ -359,15 +370,16 @@ void gemmini_t::mvin(reg_t dram_addr, reg_t sp_addr, int state_id) {
   }
 }
 
-void gemmini_t::mvout(reg_t dram_addr, reg_t sp_addr) {
+template <class Tr>
+void gemmini_t<Tr>::mvout(reg_t dram_addr, reg_t sp_addr) {
   bool const accumulator = (sp_addr >> 31) & 0x1;
   bool const full = (sp_addr >> 29) & 0x1;
-  auto const norm_cmd = static_cast<gemmini_state_t::NormCmd>((sp_addr >> 26) & 0x7);
+  auto const norm_cmd = static_cast<gemmini_enums_t::NormCmd>((sp_addr >> 26) & 0x7);
   auto const base_row_addr = (sp_addr & 0x3FFFFFF); // Strip accumulator addressing bits [31:26]
   auto const cols = (sp_addr >> addr_len) & 0xFFFF;
   auto const rows = (sp_addr >> (addr_len + 16)) & 0xFFFF;
 
-  const int block_stride = DIM;
+  const int block_stride = dim;
 
   dprintf("GEMMINI: mvout - 0x%02lx cols and 0x%02lx rows from 0x%08lx to addr 0x%08lx\n", cols, rows, sp_addr, dram_addr);
 
@@ -378,15 +390,15 @@ void gemmini_t::mvout(reg_t dram_addr, reg_t sp_addr) {
       auto const dram_row_addr = dram_addr + i*gemmini_state.store_stride;
 
       bool should_write = true;
-      for (size_t j = 0; j < cols; j += DIM) {
-        const size_t block = j / DIM;
+      for (size_t j = 0; j < cols; j += dim) {
+        const size_t block = j / dim;
         const size_t spad_row = base_row_addr + block*block_stride + i;
-        const size_t len = cols - j > DIM ? DIM : cols - j;
+        const size_t len = cols - j > dim ? dim : cols - j;
 
-        const bool is_last = j + DIM >= cols;
+        const bool is_last = j + dim >= cols;
         const auto n_cmd = is_last ? norm_cmd : non_terminating_norm_cmd(norm_cmd);
 
-        // norm is accumulator-only; spad mvouts of large MX outputs can address rows past accum_rows
+        // norm is accumulator-only; spad mvouts of large MX outputs can address rows past acc_rows
         if (accumulator) {
           should_write = apply_norm(
               &gemmini_state.accumulator.at(spad_row).at(0),
@@ -398,8 +410,8 @@ void gemmini_t::mvout(reg_t dram_addr, reg_t sp_addr) {
         continue;
 
       for (size_t j = 0; j < cols; ++j) {
-        const size_t block = j / DIM;
-        const size_t spad_col = j % DIM;
+        const size_t block = j / dim;
+        const size_t spad_col = j % dim;
         const size_t spad_row = base_row_addr + block*block_stride + i;
 
         if (accumulator) { // Apply shift and activation when moving out of accumulator
@@ -412,35 +424,35 @@ void gemmini_t::mvout(reg_t dram_addr, reg_t sp_addr) {
           auto const sizeof_output = full ? sizeof(acc_t) : sizeof(elem_dram_t);
 
           auto const dram_byte_addr = dram_row_addr + j*sizeof_output;
-#ifdef ELEM_T_IS_FLOAT
-          if (full) {
-            write_to_dram<acc_t_bits>(dram_byte_addr, acc_t_to_acc_t_bits(acc_value));
-            dprintf("%f ", acc_value);
+          if constexpr (Tr::is_float) {
+            if (full) {
+              write_to_dram<acc_t_bits>(dram_byte_addr, acc_t_to_acc_t_bits(acc_value));
+              dprintf("%f ", acc_value);
+            } else {
+              write_to_dram<elem_t_bits>(dram_byte_addr, elem_t_to_elem_t_bits(activated));
+              dprintf("%f ", activated);
+            }
           } else {
-            write_to_dram<elem_t_bits>(dram_byte_addr, elem_t_to_elem_t_bits(activated));
-            dprintf("%f ", activated);
+            if (full) {
+              write_to_dram<acc_t>(dram_byte_addr, acc_value);
+              dprintf("%d ", acc_value);
+            } else {
+              write_to_dram<elem_t>(dram_byte_addr, activated);
+              dprintf("%d ", activated);
+            }
           }
-#else
-          if (full) {
-            write_to_dram<acc_t>(dram_byte_addr, acc_value);
-            dprintf("%d ", acc_value);
-          } else {
-            write_to_dram<elem_t>(dram_byte_addr, activated);
-            dprintf("%d ", activated);
-          }
-#endif
 
         } else { // Scratchpad, write to DRAM directly
           auto const dram_byte_addr = dram_row_addr + j*sizeof(elem_dram_t);
           elem_t value = gemmini_state.spad.at(spad_row).at(spad_col);
 
-#ifdef ELEM_T_IS_FLOAT
-          write_to_dram<elem_t_bits>(dram_byte_addr, elem_t_to_elem_t_bits(value));
-          dprintf("%f ", value);
-#else
-          write_to_dram<elem_t>(dram_byte_addr, value);
-          dprintf("%d ", value);
-#endif
+          if constexpr (Tr::is_float) {
+            write_to_dram<elem_t_bits>(dram_byte_addr, elem_t_to_elem_t_bits(value));
+            dprintf("%f ", value);
+          } else {
+            write_to_dram<elem_t>(dram_byte_addr, value);
+            dprintf("%d ", value);
+          }
         }
       }
       dprintf("\n");
@@ -493,18 +505,19 @@ void gemmini_t::mvout(reg_t dram_addr, reg_t sp_addr) {
 
           auto const dram_byte_addr = dram_addr + (porow * pool_out_dim + pocol) * gemmini_state.store_stride + poch * sizeof(elem_dram_t);
 
-#ifdef ELEM_T_IS_FLOAT
-          write_to_dram<elem_t_bits>(dram_byte_addr, elem_t_to_elem_t_bits(value));
-#else
-          write_to_dram<elem_t>(dram_byte_addr, value);
-#endif
+          if constexpr (Tr::is_float) {
+            write_to_dram<elem_t_bits>(dram_byte_addr, elem_t_to_elem_t_bits(value));
+          } else {
+            write_to_dram<elem_t>(dram_byte_addr, value);
+          }
         }
       }
     }
   }
 }
 
-void gemmini_t::preload(reg_t bd_addr, reg_t c_addr) {
+template <class Tr>
+void gemmini_t<Tr>::preload(reg_t bd_addr, reg_t c_addr) {
   // TODO: rename these state variables
   gemmini_state.preload_sp_addr = static_cast<uint32_t>(bd_addr & 0xFFFFFFFF);
   gemmini_state.output_sp_addr = static_cast<uint32_t>(c_addr & 0xFFFFFFFF);
@@ -518,32 +531,33 @@ void gemmini_t::preload(reg_t bd_addr, reg_t c_addr) {
             gemmini_state.output_sp_addr, gemmini_state.preload_sp_addr);
 }
 
-void gemmini_t::config(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::config(reg_t rs1, reg_t rs2) {
   if ((rs1 & 0b11) == 0) { // rs1[1:0] == 2'b00, config_ex, configure execute pipeline
-    gemmini_state_t::Dataflow new_mode;
-    gemmini_state_t::Activation new_act;
+    gemmini_enums_t::Dataflow new_mode;
+    gemmini_enums_t::Activation new_act;
     reg_t new_sys_shift, new_sys_acc_shift, new_c_stride, new_a_stride, new_a_transpose, new_b_transpose;
 
     auto rs1_2 = (rs1 >> 2) & 0b1; // extract rs1[2], 0 = output stationary, 1 = weight stationary
     if (rs1_2 == 0) {
-      new_mode = gemmini_state_t::OS;
+      new_mode = gemmini_enums_t::OS;
     } else {
-      new_mode = gemmini_state_t::WS;
+      new_mode = gemmini_enums_t::WS;
     }
 
     auto rs1_4_3 = (rs1 >> 3) & 0b11; // extract rs1[4:3], 0 = no activation, 1 = ReLU, 2 = ReLU6
     if (rs1_4_3 == 0) {
       if (static_cast<int>(gemmini_state.acc_act) != 4) {
-        new_act = gemmini_state_t::NONE;
+        new_act = gemmini_enums_t::NONE;
       } else {
-        new_act = gemmini_state_t::SOFTMAX;
+        new_act = gemmini_enums_t::SOFTMAX;
       }
     } else if (rs1_4_3 == 1) {
-      new_act = gemmini_state_t::RELU;
+      new_act = gemmini_enums_t::RELU;
     } else if (rs1_4_3 == 2) {
-      new_act = gemmini_state_t::LAYERNORM;
+      new_act = gemmini_enums_t::LAYERNORM;
     } else if (rs1_4_3 == 3) {
-      new_act = gemmini_state_t::IGELU;
+      new_act = gemmini_enums_t::IGELU;
     } else {
       assert(false);
     }
@@ -592,11 +606,15 @@ void gemmini_t::config(reg_t rs1, reg_t rs2) {
       gemmini_state.mx_out_fmt = (rs1 >> 14) & 0x3;
       const bool fp6 = gemmini_state.mx_act_fp6d || gemmini_state.mx_wgt_fp6d || gemmini_state.mx_act_fmt == 1 ||
                        gemmini_state.mx_wgt_fmt == 1 || gemmini_state.mx_out_fmt == 1;
-      if (fp6) require(cfg.fp6, "FP6");
-      if (fp6 && ul) require(cfg.lut, "LUT (quad-rate) FP6");
+      if (gemmini_state.mx_act_fp6d) require_format(mx_format(1, gemmini_state.mx_act_fp6d & 2));
+      if (gemmini_state.mx_wgt_fp6d) require_format(mx_format(1, gemmini_state.mx_wgt_fp6d & 2));
+      if (gemmini_state.mx_act_fmt == 1) require_format(mx_format(1, gemmini_state.mx_fp8_altfmt));
+      if (gemmini_state.mx_wgt_fmt == 1) require_format(mx_format(1, gemmini_state.mx_wgt_altfmt));
+      if (gemmini_state.mx_out_fmt == 1) require_format(mx_format(1, (rs1 >> 6) & 1));
+      if (fp6 && ul) require(cfg.lut, "feature lut (quad-rate FP6)");
     }
 
-    assert(!(new_mode == gemmini_state_t::OS && !new_a_transpose && new_b_transpose) && !(new_mode == gemmini_state_t::WS && new_a_transpose && new_b_transpose));
+    assert(!(new_mode == gemmini_enums_t::OS && !new_a_transpose && new_b_transpose) && !(new_mode == gemmini_enums_t::WS && new_a_transpose && new_b_transpose));
 
   } else if ((rs1 & 0b11) == 1) { // rs1[1:0] == 2'b01, config_mvin, configure load pipeline
     const int state_id = (rs1 >> 3) & 0x3;
@@ -623,20 +641,20 @@ void gemmini_t::config(reg_t rs1, reg_t rs2) {
     dprintf("GEMMINI: config_mvout - set store stride from %lu to %lu\n", gemmini_state.store_stride, rs2 & 0xFFFFFFFF);
     gemmini_state.store_stride = rs2 & 0xFFFFFFFF;
 
-    gemmini_state_t::Activation new_act;
+    gemmini_enums_t::Activation new_act;
     auto rs1_3_2 = (rs1 >> 2) & 0b11; // extract rs1[3:2], 0 = no activation, 1 = ReLU, 2 = ReLU6
     if (rs1_3_2 == 0) {
       if (static_cast<int>(gemmini_state.acc_act) != 4) {
-        new_act = gemmini_state_t::NONE;
+        new_act = gemmini_enums_t::NONE;
       } else {
-        new_act = gemmini_state_t::SOFTMAX;
+        new_act = gemmini_enums_t::SOFTMAX;
       }
     } else if (rs1_3_2 == 1) {
-      new_act = gemmini_state_t::RELU;
+      new_act = gemmini_enums_t::RELU;
     } else if (rs1_3_2 == 2) {
-      new_act = gemmini_state_t::LAYERNORM;
+      new_act = gemmini_enums_t::LAYERNORM;
     } else if (rs1_3_2 == 3) {
-      new_act = gemmini_state_t::IGELU;
+      new_act = gemmini_enums_t::IGELU;
     } else {
       assert(false);
     }
@@ -676,7 +694,7 @@ void gemmini_t::config(reg_t rs1, reg_t rs2) {
       gemmini_state.igelu_qc = (rs2 >> 32) & 0xFFFFFFFF;
 
       auto act_msb = (rs1 >> 16) & 0x1;
-      gemmini_state.acc_act = static_cast<gemmini_state_t::Activation>((act_msb << 2) | static_cast<int>(gemmini_state.acc_act));
+      gemmini_state.acc_act = static_cast<gemmini_enums_t::Activation>((act_msb << 2) | static_cast<int>(gemmini_state.acc_act));
       assert(static_cast<int>(gemmini_state.acc_act) <= 4);
 
       if ((rs1 >> 18) & 1) { // q const type = 1
@@ -688,7 +706,8 @@ void gemmini_t::config(reg_t rs1, reg_t rs2) {
   }
 }
 
-void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
+template <class Tr>
+void gemmini_t<Tr>::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
   auto a_addr_real = static_cast<uint32_t>(a_addr & 0xFFFFFFFF);
   auto bd_addr_real = static_cast<uint32_t>(bd_addr & 0xFFFFFFFF);
 
@@ -704,14 +723,14 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
   // Preload
   if (preload) {
     dprintf("GEMMINI: compute - PEs after preloading:\n");
-    for (size_t i = 0; i < DIM; i++) {
-      for (size_t j = 0; j < DIM; j++) {
+    for (size_t i = 0; i < dim; i++) {
+      for (size_t j = 0; j < dim; j++) {
         // TODO: Handle preloads from accumulator, values are shifted and activated before preload
         if (~gemmini_state.preload_sp_addr != 0) {
           assert(((gemmini_state.preload_sp_addr >> 30) & 0b11) == 0); // Preloads from accumulator not supported
         }
 
-        bool preload_tranpose = (gemmini_state.mode == gemmini_state_t::WS) &&
+        bool preload_tranpose = (gemmini_state.mode == gemmini_enums_t::WS) &&
           gemmini_state.b_transpose;
         size_t r = preload_tranpose ? j : i;
         size_t c = preload_tranpose ? i : j;
@@ -726,11 +745,11 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
           gemmini_state.pe_state.at(i).at(j) = 0;
         }
 
-#ifdef ELEM_T_IS_FLOAT
-        dprintf("%f ", gemmini_state.pe_state.at(i).at(j));
-#else
-        dprintf("%d ", gemmini_state.pe_state.at(i).at(j));
-#endif
+        if constexpr (Tr::is_float) {
+          dprintf("%f ", gemmini_state.pe_state.at(i).at(j));
+        } else {
+          dprintf("%d ", gemmini_state.pe_state.at(i).at(j));
+        }
       }
       dprintf("\n");
     }
@@ -739,9 +758,9 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
   // Compute
   // For OS, accumulate the PE results internally in pe_state
   // For WS, allocate a new results array which won't affect pe_state, seed the results array with the bias (D) matrix
-  auto results = std::vector<std::vector<acc_t>>(DIM, std::vector<acc_t>(DIM));
-  for (size_t i = 0; i < DIM; ++i) {
-    for (size_t j = 0; j < DIM; ++j) {
+  auto results = std::vector<std::vector<acc_t>>(dim, std::vector<acc_t>(dim));
+  for (size_t i = 0; i < dim; ++i) {
+    for (size_t j = 0; j < dim; ++j) {
       if (i < bd_rows && j < bd_cols) {
         results.at(i).at(j) = (~bd_addr_real == 0) ? 0 : gemmini_state.spad.at(bd_addr_real + i).at(j);
       } else {
@@ -750,9 +769,9 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
     }
   }
 
-  for (size_t i = 0; i < DIM; ++i) {
-    for (size_t j = 0; j < DIM; ++j) {
-      for (size_t k = 0; k < DIM; ++k) {
+  for (size_t i = 0; i < dim; ++i) {
+    for (size_t j = 0; j < dim; ++j) {
+      for (size_t k = 0; k < dim; ++k) {
         elem_t a;
         if (~a_addr_real != 0) {
             const size_t r = gemmini_state.a_stride * (gemmini_state.a_transpose ? k : i);
@@ -761,15 +780,15 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
             a = i < a_rows && k < a_cols ? gemmini_state.spad.at(a_addr_real + r).at(c) : 0;
         }
 
-        if (gemmini_state.mode == gemmini_state_t::WS) {
+        if (gemmini_state.mode == gemmini_enums_t::WS) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
-#ifdef GEMMINI_BF16
-          // partial sum moves down PE rows k = 0..DIM-1, rounded to BF16 at each
-          results.at(i).at(j) = bf16_fma(a, gemmini_state.pe_state.at(k).at(j), results.at(i).at(j));
-#else
-          results.at(i).at(j) += a * gemmini_state.pe_state.at(k).at(j);
-#endif
+          if constexpr (Tr::bf16) {
+            // partial sum moves down PE rows k = 0..DIM-1, rounded to BF16 at each
+            results.at(i).at(j) = bf16_fma(a, gemmini_state.pe_state.at(k).at(j), results.at(i).at(j));
+          } else {
+            results.at(i).at(j) += a * gemmini_state.pe_state.at(k).at(j);
+          }
 #pragma GCC diagnostic pop
         } else {
           elem_t b = 0;
@@ -787,13 +806,13 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
   }
 
   dprintf("GEMMINI: compute - PEs after matmul:\n");
-  for (size_t i = 0; i < DIM; ++i) {
-    for (size_t j = 0; j < DIM; ++j) {
-#ifdef ELEM_T_IS_FLOAT
-      dprintf("%f ", gemmini_state.pe_state.at(i).at(j));
-#else
-      dprintf("%d ", gemmini_state.pe_state.at(i).at(j));
-#endif
+  for (size_t i = 0; i < dim; ++i) {
+    for (size_t j = 0; j < dim; ++j) {
+      if constexpr (Tr::is_float) {
+        dprintf("%f ", gemmini_state.pe_state.at(i).at(j));
+      } else {
+        dprintf("%d ", gemmini_state.pe_state.at(i).at(j));
+      }
     }
     dprintf("\n");
   }
@@ -807,9 +826,9 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
 
     for (size_t i = 0; i < gemmini_state.output_rows; ++i) {
       for (size_t j = 0; j < gemmini_state.output_cols; ++j) {
-        acc_t value = gemmini_state.mode == gemmini_state_t::OS ? gemmini_state.pe_state.at(i).at(j) : results.at(i).at(j);
+        acc_t value = gemmini_state.mode == gemmini_enums_t::OS ? gemmini_state.pe_state.at(i).at(j) : results.at(i).at(j);
         if (acc) {
-          output_t shifted = gemmini_state.mode == gemmini_state_t::OS ?
+          output_t shifted = gemmini_state.mode == gemmini_enums_t::OS ?
                   sys_shift(value, gemmini_state.sys_shift) :
                   sys_shift(value, 0);
 
@@ -819,22 +838,22 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
             gemmini_state.accumulator.at(base_sp_addr + gemmini_state.c_stride * i).at(j) = value;
           }
 
-#ifdef ELEM_T_IS_FLOAT
-          dprintf("%f ", gemmini_state.accumulator.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
-#else
-          dprintf("%d ", gemmini_state.accumulator.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
-#endif
+          if constexpr (Tr::is_float) {
+            dprintf("%f ", gemmini_state.accumulator.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
+          } else {
+            dprintf("%d ", gemmini_state.accumulator.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
+          }
         } else { // Move to scratchpad, apply activation along the way
-          elem_t shifted = gemmini_state.mode == gemmini_state_t::OS ?
+          elem_t shifted = gemmini_state.mode == gemmini_enums_t::OS ?
                              sys_shift(value, gemmini_state.sys_shift) :
                              sys_shift(value, 0);
           elem_t activated = apply_activation_sys(shifted);
           gemmini_state.spad.at(base_sp_addr + gemmini_state.c_stride * i).at(j) = activated;
-#ifdef ELEM_T_IS_FLOAT
-          dprintf("%f ", gemmini_state.spad.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
-#else
-          dprintf("%d ", gemmini_state.spad.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
-#endif
+          if constexpr (Tr::is_float) {
+            dprintf("%f ", gemmini_state.spad.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
+          } else {
+            dprintf("%d ", gemmini_state.spad.at(base_sp_addr + gemmini_state.c_stride * i).at(j));
+          }
         }
       }
       dprintf("\n");
@@ -842,7 +861,8 @@ void gemmini_t::compute(reg_t a_addr, reg_t bd_addr, bool preload) {
   }
 }
 
-void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws(reg_t rs1, reg_t rs2) {
   const bool ex_accumulate = rs1 & 1;
   const bool full_C = (rs1 >> 1) & 1;
   const bool low_D = (rs1 >> 2) & 1;
@@ -863,44 +883,44 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
 
   const uint32_t GARBAGE_ADDR = ~0;
 
-  const int total_spad_rows = (I * K + K * J) * DIM;
-  const int total_acc_rows = (I * J) * DIM;
+  const int total_spad_rows = (I * K + K * J) * dim;
+  const int total_acc_rows = (I * J) * dim;
 
-  if (total_spad_rows > BANK_NUM * BANK_ROWS / 2 || total_acc_rows > ACC_ROWS / 2) {
+  if (total_spad_rows > sp_rows / 2 || total_acc_rows > acc_rows / 2) {
     printf("LOOP_WS bounds were too large for double-buffering\n");
     exit(1);
   }
 
   uint32_t A_sp_addr_start = 0;
-  uint32_t B_sp_addr_start = (BANK_NUM * BANK_ROWS / 2) - K * J * DIM;
+  uint32_t B_sp_addr_start = (sp_rows / 2) - K * J * dim;
   const uint32_t D_sp_addr_start = 1 << (ADDR_LEN-1);
   const uint32_t C_sp_addr_start = (3 << (ADDR_LEN-2)) | (full_C << (ADDR_LEN-3));
-  if(a_spad_id == 2) A_sp_addr_start = (BANK_NUM * BANK_ROWS) / 2;
-  if(b_spad_id == 2) B_sp_addr_start = (BANK_NUM * BANK_ROWS) - K * J * DIM;
+  if(a_spad_id == 2) A_sp_addr_start = sp_rows / 2;
+  if(b_spad_id == 2) B_sp_addr_start = sp_rows - K * J * dim;
   if(is_resadd) {
     A_sp_addr_start = 1 << (ADDR_LEN - 1);
     B_sp_addr_start = 3 << (ADDR_LEN - 2);
     for(uint16_t i = 0; i < I; i++){
       for(uint16_t j = 0; j < J; j++){
-        const uint32_t A_sp_addr = A_sp_addr_start + (i*J+j)*DIM;
-        const uint32_t B_sp_addr = B_sp_addr_start + (i*J+j)*DIM;
-        const uint32_t C_sp_addr = C_sp_addr_start + (i*J+j)*DIM;
+        const uint32_t A_sp_addr = A_sp_addr_start + (i*J+j)*dim;
+        const uint32_t B_sp_addr = B_sp_addr_start + (i*J+j)*dim;
+        const uint32_t C_sp_addr = C_sp_addr_start + (i*J+j)*dim;
         uint64_t dram_addr, cols, rows;
-        dram_addr = gemmini_state.loop_ws_A + (i*gemmini_state.loop_ws_A_stride + j) * DIM * sizeof(elem_dram_t);
-        cols = DIM - (j == J-1 ? pad_J : 0);
-        rows = DIM - (i == I-1 ? pad_I : 0);
+        dram_addr = gemmini_state.loop_ws_A + (i*gemmini_state.loop_ws_A_stride + j) * dim * sizeof(elem_dram_t);
+        cols = dim - (j == J-1 ? pad_J : 0);
+        rows = dim - (i == I-1 ? pad_I : 0);
         mvin(dram_addr, (rows << 48) | (cols << 32) | A_sp_addr, 0);
 
-        dram_addr = gemmini_state.loop_ws_B + (i*gemmini_state.loop_ws_B_stride + j) * DIM * sizeof(elem_dram_t);
-        cols = DIM - (j == J-1 ? pad_J : 0);
-        rows = DIM - (i == I-1 ? pad_I : 0);
+        dram_addr = gemmini_state.loop_ws_B + (i*gemmini_state.loop_ws_B_stride + j) * dim * sizeof(elem_dram_t);
+        cols = dim - (j == J-1 ? pad_J : 0);
+        rows = dim - (i == I-1 ? pad_I : 0);
         mvin(dram_addr, (rows << 48) | (cols << 32) | B_sp_addr, 1);
         if(gemmini_state.loop_ws_C != 0){
           const size_t sizeof_C = full_C ? sizeof(acc_t) : sizeof(elem_dram_t);
           const uint64_t C_dram_addr = gemmini_state.loop_ws_C +
-            (i*gemmini_state.loop_ws_C_stride + j) * DIM * sizeof_C;
-          const uint64_t C_cols = DIM - (j == J - 1 ? pad_J : 0);
-          const uint64_t C_rows = DIM - (i == I - 1 ? pad_I : 0);
+            (i*gemmini_state.loop_ws_C_stride + j) * dim * sizeof_C;
+          const uint64_t C_cols = dim - (j == J - 1 ? pad_J : 0);
+          const uint64_t C_rows = dim - (i == I - 1 ? pad_I : 0);
 
           mvout(C_dram_addr, (C_rows << 48) | (C_cols << 32) | C_sp_addr);
         }
@@ -915,12 +935,12 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
         const size_t sizeof_D = low_D ? sizeof(elem_dram_t) : sizeof(acc_t);
 
         const uint64_t dram_addr = gemmini_state.loop_ws_D +
-          (i * gemmini_state.loop_ws_D_stride + j) * DIM * sizeof_D;
+          (i * gemmini_state.loop_ws_D_stride + j) * dim * sizeof_D;
 
-        const uint64_t sp_addr = D_sp_addr_start + (i*J + j)*DIM;
+        const uint64_t sp_addr = D_sp_addr_start + (i*J + j)*dim;
 
-        const uint64_t cols = DIM - (j == J-1 ? pad_J : 0);
-        const uint64_t rows = DIM - (i == I-1 ? pad_I : 0);
+        const uint64_t cols = dim - (j == J-1 ? pad_J : 0);
+        const uint64_t rows = dim - (i == I-1 ? pad_I : 0);
 
         mvin(dram_addr, (rows << 48) | (cols << 32) | sp_addr, 2);
       }
@@ -930,11 +950,11 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
   for (uint16_t k = 0; k < K; k++) {
     for (uint16_t j = 0; j < J; j++) {
       for (uint16_t i = 0; i < I; i++) {
-        const uint32_t A_sp_addr = a_transpose ? (A_sp_addr_start + (k*I + i)*DIM) :
-          (A_sp_addr_start + (i*K + k)*DIM);
-        const uint32_t B_sp_addr = b_transpose ? (B_sp_addr_start + (j*K + k)*DIM) :
-          (B_sp_addr_start + (k*J + j)*DIM);
-        const uint32_t C_sp_addr = C_sp_addr_start + (i*J + j)*DIM;
+        const uint32_t A_sp_addr = a_transpose ? (A_sp_addr_start + (k*I + i)*dim) :
+          (A_sp_addr_start + (i*K + k)*dim);
+        const uint32_t B_sp_addr = b_transpose ? (B_sp_addr_start + (j*K + k)*dim) :
+          (B_sp_addr_start + (k*J + j)*dim);
+        const uint32_t C_sp_addr = C_sp_addr_start + (i*J + j)*dim;
 
         // Mvin A
         if (j == 0 && gemmini_state.loop_ws_A != 0) {
@@ -942,14 +962,14 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
 
           if (a_transpose) {
             dram_addr = gemmini_state.loop_ws_A +
-                (k*gemmini_state.loop_ws_A_stride + i) * DIM * sizeof(elem_dram_t);
-            cols = DIM - (i == I-1 ? pad_I : 0);
-            rows = DIM - (k == K-1 ? pad_K : 0);
+                (k*gemmini_state.loop_ws_A_stride + i) * dim * sizeof(elem_dram_t);
+            cols = dim - (i == I-1 ? pad_I : 0);
+            rows = dim - (k == K-1 ? pad_K : 0);
           } else {
             dram_addr = gemmini_state.loop_ws_A +
-                (i*gemmini_state.loop_ws_A_stride + k) * DIM * sizeof(elem_dram_t);
-            cols = DIM - (k == K-1 ? pad_K : 0);
-            rows = DIM - (i == I-1 ? pad_I : 0);
+                (i*gemmini_state.loop_ws_A_stride + k) * dim * sizeof(elem_dram_t);
+            cols = dim - (k == K-1 ? pad_K : 0);
+            rows = dim - (i == I-1 ? pad_I : 0);
           }
 
           mvin(dram_addr, (rows << 48) | (cols << 32) | A_sp_addr, 0);
@@ -961,14 +981,14 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
 
           if (b_transpose) {
             dram_addr = gemmini_state.loop_ws_B +
-                (j*gemmini_state.loop_ws_B_stride + k) * DIM * sizeof(elem_dram_t);
-            cols = DIM - (k == K-1 ? pad_K : 0);
-            rows = DIM - (j == J-1 ? pad_J : 0);
+                (j*gemmini_state.loop_ws_B_stride + k) * dim * sizeof(elem_dram_t);
+            cols = dim - (k == K-1 ? pad_K : 0);
+            rows = dim - (j == J-1 ? pad_J : 0);
           } else {
             dram_addr = gemmini_state.loop_ws_B +
-                (k*gemmini_state.loop_ws_B_stride + j) * DIM * sizeof(elem_dram_t);
-            cols = DIM - (j == J-1 ? pad_J : 0);
-            rows = DIM - (k == K-1 ? pad_K : 0);
+                (k*gemmini_state.loop_ws_B_stride + j) * dim * sizeof(elem_dram_t);
+            cols = dim - (j == J-1 ? pad_J : 0);
+            rows = dim - (k == K-1 ? pad_K : 0);
           }
 
           mvin(dram_addr, (rows << 48) | (cols << 32) | B_sp_addr, 1);
@@ -983,41 +1003,41 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
             out_sp_addr &= ~(1 << (ADDR_LEN-2));
           }
 
-          const uint64_t A_cols = DIM - (k == K - 1 ? pad_K : 0);
-          const uint64_t A_rows = DIM - (i == I - 1 ? pad_I : 0);
-          const uint64_t B_cols = DIM - (j == J - 1 ? pad_J : 0);
-          const uint64_t B_rows = DIM - (k == K - 1 ? pad_K : 0);
-          const uint64_t C_cols = DIM - (j == J - 1 ? pad_J : 0);
-          const uint64_t C_rows = DIM - (i == I - 1 ? pad_I : 0);
+          const uint64_t A_cols = dim - (k == K - 1 ? pad_K : 0);
+          const uint64_t A_rows = dim - (i == I - 1 ? pad_I : 0);
+          const uint64_t B_cols = dim - (j == J - 1 ? pad_J : 0);
+          const uint64_t B_rows = dim - (k == K - 1 ? pad_K : 0);
+          const uint64_t C_cols = dim - (j == J - 1 ? pad_J : 0);
+          const uint64_t C_rows = dim - (i == I - 1 ? pad_I : 0);
 
           preload((B_rows << 48) | (B_cols << 32) | pre_sp_addr,
               (C_rows << 48) | (C_cols << 32) | out_sp_addr);
 
           compute((A_rows << 48) | (A_cols << 32) | A_sp_addr,
-              ((uint64_t)DIM << 48) | ((uint64_t)DIM << 32) | GARBAGE_ADDR, i == 0);
+              ((uint64_t)dim << 48) | ((uint64_t)dim << 32) | GARBAGE_ADDR, i == 0);
         }
 
         // Move-out C
         if (gemmini_state.loop_ws_C != 0 && k == K-1) {
           const size_t sizeof_C = full_C ? sizeof(acc_t) : sizeof(elem_dram_t);
 
-          if ((act != gemmini_state_t::LAYERNORM) && (act != gemmini_state_t::SOFTMAX)) {
+          if ((act != gemmini_enums_t::LAYERNORM) && (act != gemmini_enums_t::SOFTMAX)) {
             const uint64_t C_dram_addr = gemmini_state.loop_ws_C +
-                (i*gemmini_state.loop_ws_C_stride + j) * DIM * sizeof_C;
+                (i*gemmini_state.loop_ws_C_stride + j) * dim * sizeof_C;
 
-            const uint64_t C_cols = DIM - (j == J - 1 ? pad_J : 0);
-            const uint64_t C_rows = DIM - (i == I - 1 ? pad_I : 0);
+            const uint64_t C_cols = dim - (j == J - 1 ? pad_J : 0);
+            const uint64_t C_rows = dim - (i == I - 1 ? pad_I : 0);
 
             mvout(C_dram_addr, (C_rows << 48) | (C_cols << 32) | C_sp_addr);
           }
 
-          else if (((act == gemmini_state_t::LAYERNORM) || (act == gemmini_state_t::SOFTMAX)) && j == J - 1){
+          else if (((act == gemmini_enums_t::LAYERNORM) || (act == gemmini_enums_t::SOFTMAX)) && j == J - 1){
             int norm_cmds_size;
             uint32_t (*norm_cmds)[2];
             uint32_t ln_norm_cmds[][2] = {{1,2},{3,4},{0,0}};
             uint32_t sm_norm_cmds[][2] = {{5,5},{6,7},{0,0}};
 
-            if (act == gemmini_state_t::LAYERNORM) {
+            if (act == gemmini_enums_t::LAYERNORM) {
               norm_cmds = ln_norm_cmds;
               norm_cmds_size = 3;
             } else {
@@ -1025,7 +1045,7 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
               norm_cmds_size = 3;
             }
 
-            const size_t rows = DIM - (i == I-1 ? pad_I : 0);
+            const size_t rows = dim - (i == I-1 ? pad_I : 0);
 
             for (size_t row = 0; row < rows; row += NORM_STAT_IDS) {
               const size_t stat_ids = rows - row > NORM_STAT_IDS ?
@@ -1037,7 +1057,7 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
                   const size_t r = row + stat_id;
 
                   for (size_t jj = 0; jj < J; jj++) {
-                    uint32_t norm_C_sp_addr = C_sp_addr_start + (i*J + jj)*DIM + r;
+                    uint32_t norm_C_sp_addr = C_sp_addr_start + (i*J + jj)*dim + r;
                     if (jj + 1 == J) {
                       norm_C_sp_addr |= (norm_cmds[cmd][1] << 26); // Final mean/inv-std-dev calculation
                     } else {
@@ -1045,10 +1065,10 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
                     }
 
                     const uint64_t C_dram_addr = gemmini_state.loop_ws_C +
-                      (i*gemmini_state.loop_ws_C_stride + jj) * DIM * sizeof_C +
+                      (i*gemmini_state.loop_ws_C_stride + jj) * dim * sizeof_C +
                       r * gemmini_state.loop_ws_C_stride * sizeof_C;
 
-                    const size_t cols = DIM - (jj + 1 == J ? pad_J : 0);
+                    const size_t cols = dim - (jj + 1 == J ? pad_J : 0);
 
                     // gemmini_extended_mvout(C_dram_addr, norm_C_sp_addr, cols, 1);
                     mvout(C_dram_addr, ((uint64_t)1 << 48) | (cols << 32) | norm_C_sp_addr);
@@ -1063,7 +1083,8 @@ void gemmini_t::loop_ws(reg_t rs1, reg_t rs2) {
   }
 }
 
-void gemmini_t::compute_cisc() {
+template <class Tr>
+void gemmini_t<Tr>::compute_cisc() {
   // `compute` performs Gemmini's core function - matrix multiply-add -
   //  without referencing any underlying hardware detail.
   //
@@ -1112,11 +1133,11 @@ void gemmini_t::compute_cisc() {
                                i*sizeof(elem_dram_t)*gemmini_state.n;
     for (size_t j = 0; j < gemmini_state.n; j++) {
       auto const dram_byte_addr = dram_row_addr + j*sizeof(elem_dram_t);
-#ifdef ELEM_T_IS_FLOAT
-      write_to_dram<elem_t_bits>(dram_byte_addr, C->at(i).at(j));
-#else
-      write_to_dram<elem_t>(dram_byte_addr, C->at(i).at(j));
-#endif
+      if constexpr (Tr::is_float) {
+        write_to_dram<elem_t_bits>(dram_byte_addr, C->at(i).at(j));
+      } else {
+        write_to_dram<elem_t>(dram_byte_addr, C->at(i).at(j));
+      }
     }
   }
 }
@@ -1138,7 +1159,8 @@ union counter_op_param {
   };
 };
 
-reg_t gemmini_t::counter_operation(reg_t rs1) {
+template <class Tr>
+reg_t gemmini_t<Tr>::counter_operation(reg_t rs1) {
   counter_op_param decoder;
   decoder.arg = rs1;
 
@@ -1170,7 +1192,8 @@ reg_t gemmini_t::counter_operation(reg_t rs1) {
     return gemmini_state.counter_val[decoder.counter_index];
 }
 
-void gemmini_t::loop_ws_config_bounds(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_bounds(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_I = rs2 & 0xFFFF;
   gemmini_state.loop_ws_J = (rs2 >> 16) & 0xFFFF;
   gemmini_state.loop_ws_K = (rs2 >> 32) & 0xFFFF;
@@ -1180,39 +1203,46 @@ void gemmini_t::loop_ws_config_bounds(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_pad_K = (rs1 >> 32) & 0xFFFF;
 }
 
-void gemmini_t::loop_ws_config_addrs_AB(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_addrs_AB(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_A = rs1;
   gemmini_state.loop_ws_B = rs2;
 }
 
-void gemmini_t::loop_ws_config_addrs_DC(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_addrs_DC(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_D = rs1;
   gemmini_state.loop_ws_C = rs2;
 }
 
-void gemmini_t::loop_ws_config_strides_AB(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_strides_AB(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_A_stride = rs1;
   gemmini_state.loop_ws_B_stride = rs2;
 }
 
-void gemmini_t::loop_ws_config_strides_DC(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_strides_DC(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_D_stride = rs1;
   gemmini_state.loop_ws_C_stride = rs2;
 }
 
-void gemmini_t::loop_ws_config_spad_AB(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_spad_AB(reg_t rs1, reg_t rs2) {
   gemmini_state.mx_loop_a_spad = (uint32_t)rs1;
   gemmini_state.mx_loop_b_spad = (uint32_t)rs2;
   gemmini_state.mx_slot_a_start[gemmini_state.mx_loop_slot] = (uint32_t)rs1;   // the slot the next LOOP_WS takes
   gemmini_state.mx_slot_b_end[gemmini_state.mx_loop_slot] = (uint32_t)rs2;
 }
 
-void gemmini_t::loop_ws_config_spad_C(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_spad_C(reg_t rs1, reg_t rs2) {
   gemmini_state.mx_loop_c_spad = (uint32_t)rs1;
   (void)rs2;
 }
 
-void gemmini_t::mxquant_config_mvout(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::mxquant_config_mvout(reg_t rs1, reg_t rs2) {
   gemmini_state.mx_scale_dram          = rs1 & 0x1FFFFFFFFULL;
   gemmini_state.mx_tiles_I             = (rs1 >> 33) & 0x1FF;
   gemmini_state.mx_tiles_J             = (rs1 >> 42) & 0x1FF;
@@ -1226,60 +1256,58 @@ void gemmini_t::mxquant_config_mvout(reg_t rs1, reg_t rs2) {
 
 // VPU_EXEC: rs1 = src1[13:0] | src2[27:14] | dst[41:28] | rows[57:42], rs2 = op[3:0] | bcast[4] | rlen[14:5] | imm[31:16]; all inputs read before any write
 // row-address field width (RTL VpuCmd.fieldW): 14, or 15 when the spad has more rows
-#ifdef GEMMINI_BF16
-static const unsigned SPAD_RA_F = 14;   // max(14, log2 spad rows); a BF16 spad has 256 KB / (2*DIM) <= 16384 rows
-#else
-static const unsigned SPAD_RA_F = (BANK_NUM * BANK_ROWS > 16384) ? 15 : 14;
-#endif
-static const uint32_t SPAD_RA_FMASK = (1u << SPAD_RA_F) - 1;
-static const uint32_t SPAD_ROW_MASK = BANK_NUM * BANK_ROWS - 1;   // spad row index (power of 2)
-void gemmini_t::vpu_exec(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::vpu_exec(reg_t rs1, reg_t rs2) {
+  const unsigned SPAD_RA_F = spad_ra_f;
+  const uint32_t SPAD_RA_FMASK = (1u << SPAD_RA_F) - 1, SPAD_ROW_MASK = sp_rows - 1;   // spad row index (power of 2)
   const uint32_t src1 = rs1 & SPAD_RA_FMASK, src2 = (rs1 >> SPAD_RA_F) & SPAD_RA_FMASK, dst = (rs1 >> (2 * SPAD_RA_F)) & SPAD_RA_FMASK;
   const int rows = (int)((rs1 >> (3 * SPAD_RA_F)) & 0xFFFF);
   const int op = (int)(rs2 & 0xF), bcast = (int)((rs2 >> 4) & 1);
   int rlen = (int)((rs2 >> 5) & 0x3FF);
   const uint16_t imm = (uint16_t)((rs2 >> 16) & 0xFFFF);
-  if (DIM * sizeof(elem_dram_t) != 2 * VPU_LANES) { fprintf(stderr, "VPU_EXEC: one spad row must be VPU_LANES BF16\n"); abort(); }
+  const int L = vpu_lanes;
+  if (L > VPU_MAX_LANES) { fprintf(stderr, "VPU_EXEC: %d lanes > VPU_MAX_LANES\n", L); abort(); }
   if (op > VPU_EXPSUM) { fprintf(stderr, "VPU_EXEC: illegal op %d\n", op); abort(); }
   if (rows == 0) return;
   if (rlen == 0) rlen = 1024;   // RTL row-in-group counter is 10 bits
-  if (gemmini_state.spad.size() < 0x4000) gemmini_state.spad.resize(0x4000, std::vector<elem_t>(DIM, 0));
+  if (gemmini_state.spad.size() < 0x4000) gemmini_state.spad.resize(0x4000, std::vector<elem_t>(dim, 0));
   auto rd = [&](uint32_t addr, uint16_t *v) {
     const auto &r = gemmini_state.spad[addr & SPAD_ROW_MASK];
-#if defined(GEMMINI_BF16)
-    for (int l = 0; l < VPU_LANES; l++) v[l] = f32_to_bf16_bits(r[l]);
-#else
-    for (int l = 0; l < VPU_LANES; l++) v[l] = (uint16_t)((uint8_t)r[2 * l] | ((uint8_t)r[2 * l + 1] << 8));
-#endif
+    if constexpr (Tr::bf16) {
+      for (int l = 0; l < L; l++) v[l] = f32_to_bf16_bits(r[l]);
+    } else {
+      for (int l = 0; l < L; l++) v[l] = (uint16_t)((uint8_t)r[2 * l] | ((uint8_t)r[2 * l + 1] << 8));
+    }
   };
   // one VPU row back into a spad row (BF16 elements in the BF16 build, byte pairs otherwise)
   auto wr = [&](uint32_t addr, const uint16_t *v) {
     auto &r = gemmini_state.spad[addr & SPAD_ROW_MASK];
-#if defined(GEMMINI_BF16)
-    for (int l = 0; l < VPU_LANES; l++) r[l] = bf16_bits_to_f32(v[l]);
-#else
-    for (int l = 0; l < VPU_LANES; l++) { r[2 * l] = (elem_t)(v[l] & 0xFF); r[2 * l + 1] = (elem_t)(v[l] >> 8); }
-#endif
+    if constexpr (Tr::bf16) {
+      for (int l = 0; l < L; l++) r[l] = bf16_bits_to_f32(v[l]);
+    } else {
+      for (int l = 0; l < L; l++) { r[2 * l] = (elem_t)(v[l] & 0xFF); r[2 * l + 1] = (elem_t)(v[l] >> 8); }
+    }
   };
   const int n2 = bcast ? (rows + rlen - 1) / rlen : rows;
-  std::vector<std::array<uint16_t, VPU_LANES>> a(rows), b(vpu_uses_src2(op) ? n2 : 0), o(rows);
-  for (int i = 0; i < rows; i++) rd(src1 + i, a[i].data());
-  for (int i = 0; i < (int)b.size(); i++) rd(src2 + i, b[i].data());
-  vpu_ref_exec(op, (uint16_t (*)[VPU_LANES])o.data(), (const uint16_t (*)[VPU_LANES])a.data(),
-               b.empty() ? nullptr : (const uint16_t (*)[VPU_LANES])b.data(), rows, rlen, bcast, imm);
+  std::vector<uint16_t> a(rows * L), b(vpu_uses_src2(op) ? n2 * L : 0), o(rows * L);
+  for (int i = 0; i < rows; i++) rd(src1 + i, &a[i * L]);
+  for (int i = 0; i < (int)b.size() / L; i++) rd(src2 + i, &b[i * L]);
+  vpu_ref_exec_n(L, op, o.data(), a.data(), b.empty() ? nullptr : b.data(), rows, rlen, bcast, imm);
   const int nout = vpu_is_reduction(op) ? rows / rlen : rows;
-  for (int i = 0; i < nout; i++) wr(dst + i, o[i].data());
+  for (int i = 0; i < nout; i++) wr(dst + i, &o[i * L]);
   if (op == VPU_EXPSUM) {   // row sums of the written result (as RSUM over it), one row per logical row at imm[13:0]
-    std::vector<std::array<uint16_t, VPU_LANES>> s(rows / rlen);
-    vpu_ref_exec(VPU_RSUM, (uint16_t (*)[VPU_LANES])s.data(), (const uint16_t (*)[VPU_LANES])o.data(), nullptr,
-                 rows, rlen, 0, 0);
-    for (int g = 0; g < rows / rlen; g++) wr((imm & SPAD_ROW_MASK) + g, s[g].data());
+    std::vector<uint16_t> s(rows / rlen * L);
+    vpu_ref_exec_n(L, VPU_RSUM, s.data(), o.data(), nullptr, rows, rlen, 0, 0);
+    for (int g = 0; g < rows / rlen; g++) wr((imm & SPAD_ROW_MASK) + g, &s[g * L]);
   }
 }
 
 // SPAD_REQUANT: rs1 = src[13:0] | dst[27:14] | tiled[28] | resident[29] | scale DRAM[62:30], rs2 = M[15:0] | N[31:16] | fp4[32]
 // BF16 spad tile -> E4M3 or FP4 codes (flat or operand-A tiled) + one E8M0 per 32 values, as the matmul requant
-void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::spad_requant(reg_t rs1, reg_t rs2) {
+  const unsigned SPAD_RA_F = spad_ra_f;
+  const uint32_t SPAD_RA_FMASK = (1u << SPAD_RA_F) - 1, SPAD_ROW_MASK = sp_rows - 1;   // spad row index (power of 2)
   const uint32_t src = rs1 & SPAD_RA_FMASK, dst = (rs1 >> SPAD_RA_F) & SPAD_RA_FMASK;
   const bool tiled = (rs1 >> (2 * SPAD_RA_F)) & 1;
   const bool resident = (rs1 >> (2 * SPAD_RA_F + 1)) & 1;
@@ -1290,13 +1318,13 @@ void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
   const bool lut = (rs2 >> 33) & 1, lut_fp6 = (rs2 >> 34) & 1, lut_alt = (rs2 >> 35) & 1;
   const int lut_g = (int)((rs2 >> 36) & 0x1F);
   // DIM=32: one requantizer beat is 2 blocks of a row, so N is a multiple of 64
-  if ((DIM != 16 && DIM != 8 && DIM != 4 && DIM != 32) || N % (DIM == 32 ? 64 : 32) != 0 || M % 8 != 0 || ((M * (N / 32)) % 32) != 0 ||
+  if ((dim != 16 && dim != 8 && dim != 4 && dim != 32) || N % (dim == 32 ? 64 : 32) != 0 || M % 8 != 0 || ((M * (N / 32)) % 32) != 0 ||
       M * (N / 32) > 2048) {
     fprintf(stderr, "SPAD_REQUANT: needs DIM=8|16|32, N%%32==0 (DIM=32: N%%64==0), M%%8==0, M*N/32 a multiple of 32 and <= 2048\n");
     abort();
   }
-  if (gemmini_state.spad.size() < SPAD_ROW_MASK + 1) gemmini_state.spad.resize(SPAD_ROW_MASK + 1, std::vector<elem_t>(DIM, 0));
-  const int IR = 64 / DIM, OR = 32 / DIM, BPR = DIM / 2;   // BF16 rows / code rows per block, BF16 per row
+  if (gemmini_state.spad.size() < SPAD_ROW_MASK + 1) gemmini_state.spad.resize(SPAD_ROW_MASK + 1, std::vector<elem_t>(dim, 0));
+  const int IR = 64 / dim, OR = 32 / dim, BPR = dim / 2;   // BF16 rows / code rows per block, BF16 per row
   const int GN = N / 32;
   for (int m = 0; m < M; m++)
     for (int b = 0; b < GN; b++) {
@@ -1332,8 +1360,8 @@ void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
         const uint8_t *cb = &gemmini_state.mx_lut_c[(size_t)(m >> lut_g) * 16];
         for (int k = 0; k < 32; k++) {
           const int p = m / 2, n = 32 * b + k;
-          const uint32_t r = tiled ? dst + (uint32_t)((p / DIM) * (N / DIM) + n / DIM) * DIM + (uint32_t)(p % DIM)
-                                   : dst + (uint32_t)(p * (N / DIM) + n / DIM);
+          const uint32_t r = tiled ? dst + (uint32_t)((p / dim) * (N / dim) + n / dim) * dim + (uint32_t)(p % dim)
+                                   : dst + (uint32_t)(p * (N / dim) + n / dim);
           auto &row = gemmini_state.spad[r & SPAD_ROW_MASK];
           const uint16_t sb = mx::f32_to_bf16_rne(v[k] / scale);
           const uint8_t code = (uint8_t)(
@@ -1341,39 +1369,40 @@ void gemmini_t::spad_requant(reg_t rs1, reg_t rs2) {
                                  : mx::fp6e3m2_nearest_finder(mx::bf16_bits_to_fp6_e3m2_code(sb), cb))
                       : (lut_alt ? mx::fp8_e5m2_nearest_finder(mx::bf16_bits_to_e5m2_code(sb), cb)
                                  : mx::fp8_e4m3_nearest_finder(mx::fp8_e4m3_to_code(mx::bf16_to_f32(sb)), cb))) & 0xF;
-          uint8_t byte = (uint8_t)row[n % DIM];
+          uint8_t byte = (uint8_t)row[n % dim];
           byte = (m & 1) ? (uint8_t)((byte & 0x0F) | (code << 4)) : (uint8_t)((byte & 0xF0) | code);
-          row[n % DIM] = (elem_t)byte;
+          row[n % dim] = (elem_t)byte;
         }
         continue;
       }
       if (fp4) {
         for (int k = 0; k < 32; k++) {
           const int p = m / 2, n = 32 * b + k;
-          const uint32_t r = tiled ? dst + (uint32_t)((p / DIM) * (N / DIM) + n / DIM) * DIM + (uint32_t)(p % DIM)
-                                   : dst + (uint32_t)(p * (N / DIM) + n / DIM);
+          const uint32_t r = tiled ? dst + (uint32_t)((p / dim) * (N / dim) + n / dim) * dim + (uint32_t)(p % dim)
+                                   : dst + (uint32_t)(p * (N / dim) + n / dim);
           auto &row = gemmini_state.spad[r & SPAD_ROW_MASK];
           const uint8_t code = mx::bf16_bits_to_fp4_e2m1_code(mx::f32_to_bf16_rne(v[k] / scale));
-          uint8_t byte = (uint8_t)row[n % DIM];
+          uint8_t byte = (uint8_t)row[n % dim];
           byte = (m & 1) ? (uint8_t)((byte & 0x0F) | (code << 4)) : (uint8_t)((byte & 0xF0) | code);
-          row[n % DIM] = (elem_t)byte;
+          row[n % dim] = (elem_t)byte;
         }
         continue;
       }
       for (int h = 0; h < OR; h++) {
-        const uint32_t r = tiled ? dst + (uint32_t)((m / DIM) * (N / DIM) + OR * b + h) * DIM + (uint32_t)(m % DIM)
+        const uint32_t r = tiled ? dst + (uint32_t)((m / dim) * (N / dim) + OR * b + h) * dim + (uint32_t)(m % dim)
                                  : dst + OR * blk + (uint32_t)h;
         auto &row = gemmini_state.spad[r & SPAD_ROW_MASK];
         // -0.0 keeps its sign (0x80) as in the RTL requantizer
-        for (int c = 0; c < DIM; c++) {
-          const float x = v[DIM * h + c] / scale;
+        for (int c = 0; c < dim; c++) {
+          const float x = v[dim * h + c] / scale;
           row[c] = (elem_t)(x == 0.0f && std::signbit(x) ? 0x80 : mx::fp8_e4m3_to_code(x));
         }
       }
     }
 }
 
-void gemmini_t::mx_load_scales(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::mx_load_scales(reg_t rs1, reg_t rs2) {
   // rs1[39:0] addr, [63:40] DRAM row pitch; rs2[31:0] bytes/row, [32] sel, [45:33] dest byte offset, [53:46] rows (0 = 1)
   const reg_t dram_addr = rs1 & 0xFFFFFFFFFFULL;
   const uint32_t pitch = (uint32_t)((rs1 >> 40) & 0xFFFFFF);
@@ -1392,14 +1421,17 @@ void gemmini_t::mx_load_scales(reg_t rs1, reg_t rs2) {
   mx_scale_tag(sel, dest, (size_t)rows * len);
 }
 
-bool gemmini_t::mx_act_quad() const {
+template <class Tr>
+bool gemmini_t<Tr>::mx_act_quad() const {
   return gemmini_state.mx_act_fmt != 0 || gemmini_state.mx_fp8_altfmt || gemmini_state.mx_lut_a_loaded;
 }
-bool gemmini_t::mx_wgt_quad() const {
+template <class Tr>
+bool gemmini_t<Tr>::mx_wgt_quad() const {
   return gemmini_state.mx_wgt_fmt != 0 || gemmini_state.mx_wgt_altfmt || gemmini_state.mx_lut_b_loaded;
 }
 
-void gemmini_t::mx_scale_tag(bool wgt, size_t off, size_t n) {
+template <class Tr>
+void gemmini_t<Tr>::mx_scale_tag(bool wgt, size_t off, size_t n) {
   auto &t = wgt ? gemmini_state.mx_scale_b_tag : gemmini_state.mx_scale_a_tag;
   if (t.size() < off + n) t.resize(off + n, 0);
   std::fill(t.begin() + off, t.begin() + off + n, (wgt ? mx_wgt_quad() : mx_act_quad()) ? 2 : 1);
@@ -1411,7 +1443,8 @@ static inline float mx_single_decode(uint8_t b, uint8_t fp6d) {
   return mx::fp8_e4m3_decode(b);
 }
 
-uint8_t gemmini_t::mx_scale_rd(bool wgt, size_t off) {
+template <class Tr>
+uint8_t gemmini_t<Tr>::mx_scale_rd(bool wgt, size_t off) {
   const auto &m = wgt ? gemmini_state.mx_scale_b_mem : gemmini_state.mx_scale_a_mem;
   const auto &t = wgt ? gemmini_state.mx_scale_b_tag : gemmini_state.mx_scale_a_tag;
   const uint8_t want = (wgt ? mx_wgt_quad() : mx_act_quad()) ? 2 : 1;
@@ -1426,7 +1459,8 @@ uint8_t gemmini_t::mx_scale_rd(bool wgt, size_t off) {
   return off < m.size() ? m[off] : 0x7f;
 }
 
-void gemmini_t::mx_read_smem(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::mx_read_smem(reg_t rs1, reg_t rs2) {
   const reg_t dram_addr = rs1;
   const uint32_t smem_off_words = (uint32_t)(rs2 & 0xFFFFFFFFu);
   const uint32_t num_words      = (uint32_t)((rs2 >> 32) & 0xFFFFFFFFu);
@@ -1439,7 +1473,8 @@ void gemmini_t::mx_read_smem(reg_t rs1, reg_t rs2) {
 }
 
 // Load num_luts 16-entry codebooks from DRAM; rs1 = addr, rs2 = entry bits[39:34] | sel[33:32] (0=B, 1=A, 2=C) | num_luts
-void gemmini_t::mx_load_lut(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::mx_load_lut(reg_t rs1, reg_t rs2) {
   gemmini_state.mx_lut_en = 1;
   const reg_t dram_addr = rs1;
   const uint32_t num_luts = (uint32_t)(rs2 & 0xFFFFFFFFu);
@@ -1470,20 +1505,23 @@ void gemmini_t::mx_load_lut(reg_t rs1, reg_t rs2) {
   }
 }
 
-void gemmini_t::loop_ws_config_scales(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_scales(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_A_sc = rs1;
   gemmini_state.loop_ws_B_sc = rs2;
 }
 
-void gemmini_t::loop_ws_config_scale_strides(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_ws_config_scale_strides(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_ws_A_sc_stride = rs1;
   gemmini_state.loop_ws_B_sc_stride = rs2;
 }
 
 // Loop-managed scales (LOOP_WS_CONFIG_SCALES): the loop unit's LdS + in-stream CONFIG_SCALE_MEM, into scale half = slot
 // (A skipped when the slot already holds the same slice); TWa/TWb = scale bytes per A row / B col (2*DIM if quad)
-void gemmini_t::mx_loop_managed_scales(uint16_t I, uint16_t J, uint16_t K, reg_t TWa, reg_t TWb, uint8_t slot) {
-  const reg_t rows = (reg_t)K * DIM / 32;
+template <class Tr>
+void gemmini_t<Tr>::mx_loop_managed_scales(uint16_t I, uint16_t J, uint16_t K, reg_t TWa, reg_t TWb, uint8_t slot) {
+  const reg_t rows = (reg_t)K * dim / 32;
   const reg_t dest = (reg_t)slot << 12;
   const bool hit = gemmini_state.loop_ws_A == 0 && gemmini_state.mx_asc_valid[slot] &&
                    gemmini_state.mx_asc_addr[slot] == gemmini_state.loop_ws_A_sc &&
@@ -1511,17 +1549,18 @@ void gemmini_t::mx_loop_managed_scales(uint16_t I, uint16_t J, uint16_t K, reg_t
 }
 
 // Loop-managed codebooks (LOOP_WS_CONFIG_LUTS): Spike loads them at entry 0, equivalent to the RTL's per-slot halves
-void gemmini_t::mx_loop_managed_luts(uint16_t I, uint16_t J) {
+template <class Tr>
+void gemmini_t<Tr>::mx_loop_managed_luts(uint16_t I, uint16_t J) {
   const int G = gemmini_state.mx_lut_update_granularity;
   if (gemmini_state.loop_ws_A_lut != 0) {
-    const reg_t num = ((reg_t)I * 2 * DIM) >> G;   // LUT operands are quad: 2*DIM rows / cols per tile
+    const reg_t num = ((reg_t)I * 2 * dim) >> G;   // LUT operands are quad: 2*DIM rows / cols per tile
     const reg_t ebits = gemmini_state.mx_act_fmt == 1 ? 6 : 8;   // FP6 codebooks 6 b, FP8 8 b
     mx_load_lut(gemmini_state.loop_ws_A_lut, num | (1ULL << 32) | (ebits << 34));
   }
   if (gemmini_state.loop_ws_B_lut != 0) {
-    reg_t num = ((reg_t)J * 2 * DIM) >> G;
+    reg_t num = ((reg_t)J * 2 * dim) >> G;
     gemmini_state.mx_lut_kb_cbs = (uint32_t)num;
-    if (gemmini_state.mx_lut_kb) num *= ((reg_t)gemmini_state.loop_ws_K * DIM) / 32;   // one set per K-block, back to back
+    if (gemmini_state.mx_lut_kb) num *= ((reg_t)gemmini_state.loop_ws_K * dim) / 32;   // one set per K-block, back to back
     const reg_t ebits = gemmini_state.mx_wgt_fmt == 1 ? 6 : 8;
     mx_load_lut(gemmini_state.loop_ws_B_lut, num | (0ULL << 32) | (ebits << 34));
   }
@@ -1529,18 +1568,19 @@ void gemmini_t::mx_loop_managed_luts(uint16_t I, uint16_t J) {
 
 // Mixed-K loop: one DRAM loop per run of same-kind K-blocks, in K order, accumulating into one output
 // LUT K-blocks keep the loop's formats; plain K-blocks read E4M3-single / direct-FP6 operands from the KMIX bases
-void gemmini_t::mx_loop_ws_dram_kmix(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::mx_loop_ws_dram_kmix(reg_t rs1, reg_t rs2) {
   auto &st = gemmini_state;
   const gemmini_state_t saved = st;
   if (st.loop_ws_A == 0 || st.loop_ws_B == 0) { printf("MX mixed-K loop: A and B must come from DRAM\n"); exit(1); }
-  const int T = 32 / DIM;                                  // k tiles per 32-wide K-block (DIM >= 16)
+  const int T = 32 / dim;                                  // k tiles per 32-wide K-block (DIM >= 16)
   const int nkb = st.loop_ws_K / T;
   const auto low = [&](int kb) { return (st.kmask[kb >> 6] >> (kb & 63)) & 1; };
   const auto quad = [&](uint8_t f, bool alt, bool lut, uint64_t ptr) { return f == 1 || f == 2 || (f == 0 && (alt || lut || ptr)); };
   const bool a_quad = quad(st.mx_act_fmt, st.mx_fp8_altfmt, st.mx_lut_a_loaded, st.loop_ws_A_lut);
   const bool b_quad = quad(st.mx_wgt_fmt, st.mx_wgt_altfmt, st.mx_lut_b_loaded, st.loop_ws_B_lut);
   const int G = st.mx_lut_update_granularity;
-  const uint64_t cbs = ((uint64_t)st.loop_ws_J * 2 * DIM) >> G;   // weight codebooks per K-block
+  const uint64_t cbs = ((uint64_t)st.loop_ws_J * 2 * dim) >> G;   // weight codebooks per K-block
   const uint64_t cb_bytes = (st.mx_wgt_fmt == 1 ? 12 : 16);
   uint64_t ord = 0;                                        // LUT K-blocks so far
   for (int kb0 = 0; kb0 < nkb;) {
@@ -1604,7 +1644,8 @@ void gemmini_t::mx_loop_ws_dram_kmix(reg_t rs1, reg_t rs2) {
   st.kmask[0] = st.kmask[1] = 0;
 }
 
-void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
   const bool ex_accumulate = rs1 & 1;
   const uint8_t a_spad_id = (rs1 >> 18) & 0b11;
   const uint8_t b_spad_id = (rs1 >> 16) & 0b11;
@@ -1620,8 +1661,8 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
   const bool wgt_fp4 = st.mx_wgt_fmt == 2 && !st.mx_wgt_altfmt && !st.mx_lut_b_loaded && st.loop_ws_B_lut == 0;
   const bool act_ok = act_single || act_fp4 || lutq(st.mx_act_fmt, st.mx_fp8_altfmt, st.mx_lut_a_loaded, st.loop_ws_A_lut);
   const bool wgt_ok = wgt_single || wgt_fp4 || lutq(st.mx_wgt_fmt, st.mx_wgt_altfmt, st.mx_lut_b_loaded, st.loop_ws_B_lut);
-  const reg_t TWa = act_single ? DIM : 2 * DIM;   // scale bytes per tile row (act) / col (wgt)
-  const reg_t TWb = wgt_single ? DIM : 2 * DIM;
+  const reg_t TWa = act_single ? dim : 2 * dim;   // scale bytes per tile row (act) / col (wgt)
+  const reg_t TWb = wgt_single ? dim : 2 * dim;
   // pad_I only with a single act
   const uint16_t pad_I = gemmini_state.loop_ws_pad_I;
   if (!(act_ok && wgt_ok) || gemmini_state.mx_out_fmt != 3 || (rs2 & 0x7) ||
@@ -1630,11 +1671,11 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
     printf("MX DRAM LOOP_WS: operands E4M3-single / FP4 / LUT only, BF16 out, no pad_J/K, D, transpose or resadd\n");
     exit(1);
   }
-  const uint32_t half = (BANK_NUM * BANK_ROWS) / 2;
+  const uint32_t half = sp_rows / 2;
   // spad id 0: the slot's a_addr_start / b_addr_end (LOOP_WS_CONFIG_SPAD_AB, else the slot's half)
   const uint32_t A_sp = a_spad_id ? (a_spad_id - 1) * half : gemmini_state.mx_slot_a_start[slot];
   const uint32_t B_end = b_spad_id ? b_spad_id * half : gemmini_state.mx_slot_b_end[slot];
-  const uint32_t B_sp = B_end - (uint32_t)K * J * DIM;
+  const uint32_t B_sp = B_end - (uint32_t)K * J * dim;
 
   gemmini_state.mx_lut_kb = (rs2 >> 12) & 1;
   // codebooks first: a loop-managed codebook makes that operand quad for the scale loads
@@ -1643,19 +1684,19 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
 
   for (uint16_t i = 0; i < I && gemmini_state.loop_ws_A != 0; i++)
     for (uint16_t k = 0; k < K; k++)
-      mvin(gemmini_state.loop_ws_A + (i * gemmini_state.loop_ws_A_stride + k) * DIM * sizeof(elem_dram_t),
-           ((uint64_t)(i == I - 1 ? DIM - pad_I : DIM) << 48) | ((uint64_t)DIM << 32) | (A_sp + (i * K + k) * DIM), 0);
+      mvin(gemmini_state.loop_ws_A + (i * gemmini_state.loop_ws_A_stride + k) * dim * sizeof(elem_dram_t),
+           ((uint64_t)(i == I - 1 ? dim - pad_I : dim) << 48) | ((uint64_t)dim << 32) | (A_sp + (i * K + k) * dim), 0);
   for (uint16_t k = 0; k < K && gemmini_state.loop_ws_B != 0; k++)
     for (uint16_t j = 0; j < J; j++)
-      mvin(gemmini_state.loop_ws_B + (k * gemmini_state.loop_ws_B_stride + j) * DIM * sizeof(elem_dram_t),
-           ((uint64_t)DIM << 48) | ((uint64_t)DIM << 32) | (B_sp + (k * J + j) * DIM), 1);
+      mvin(gemmini_state.loop_ws_B + (k * gemmini_state.loop_ws_B_stride + j) * dim * sizeof(elem_dram_t),
+           ((uint64_t)dim << 48) | ((uint64_t)dim << 32) | (B_sp + (k * J + j) * dim), 1);
 
   gemmini_state.mx_loop_a_spad = A_sp;
   gemmini_state.mx_loop_b_spad = B_end;
   gemmini_state.mx_dram_C = gemmini_state.loop_ws_C;
   gemmini_state.mx_dram_C_stride = gemmini_state.loop_ws_C_stride;
   gemmini_state.mx_dram_out = true;
-  gemmini_state.mx_dram_rows = act_single ? (uint32_t)I * DIM - pad_I : 0;   // C rows stored (padded ones untouched)
+  gemmini_state.mx_dram_rows = act_single ? (uint32_t)I * dim - pad_I : 0;   // C rows stored (padded ones untouched)
   mx_loop_ws_spad(ex_accumulate, 0);   // C_spad 0 (shadow acc base), no skips
   gemmini_state.mx_dram_out = false;
   gemmini_state.mx_dram_rows = 0;
@@ -1663,39 +1704,41 @@ void gemmini_t::mx_loop_ws_dram(reg_t rs1, reg_t rs2) {
   gemmini_state.mx_loop_spad_marker = false;
 }
 
-void gemmini_t::mvout_spad(reg_t rs1, reg_t rs2) {
-#ifdef GEMMINI_BF16
-  // STORE_SPAD: acc rows -> activation -> RNE BF16 -> spad; rs1 = dst row | stride[63:32] (bit 63: unit); rs2 as mvout
-  const uint32_t dst_base = (uint32_t)(rs1 & 0x3FFFFFFF);
-  const uint32_t stride_field = (uint32_t)(rs1 >> 32);
-  const uint32_t step = (stride_field >> 31) ? 1 : stride_field;
-  const uint32_t src = (uint32_t)(rs2 & 0xFFFFFFFF);
-  const auto cols = (rs2 >> addr_len) & 0xFFFF;
-  const auto rows = (rs2 >> (addr_len + 16)) & 0xFFFF;
-  if (!((src >> 31) & 1)) { fprintf(stderr, "STORE_SPAD: only accumulator sources are supported\n"); abort(); }
-  const uint32_t src_row = src & 0x3FFFFFF;
+template <class Tr>
+void gemmini_t<Tr>::mvout_spad(reg_t rs1, reg_t rs2) {
+  if constexpr (Tr::bf16) {
+    // STORE_SPAD: acc rows -> activation -> RNE BF16 -> spad; rs1 = dst row | stride[63:32] (bit 63: unit); rs2 as mvout
+    const uint32_t dst_base = (uint32_t)(rs1 & 0x3FFFFFFF);
+    const uint32_t stride_field = (uint32_t)(rs1 >> 32);
+    const uint32_t step = (stride_field >> 31) ? 1 : stride_field;
+    const uint32_t src = (uint32_t)(rs2 & 0xFFFFFFFF);
+    const auto cols = (rs2 >> addr_len) & 0xFFFF;
+    const auto rows = (rs2 >> (addr_len + 16)) & 0xFFFF;
+    if (!((src >> 31) & 1)) { fprintf(stderr, "STORE_SPAD: only accumulator sources are supported\n"); abort(); }
+    const uint32_t src_row = src & 0x3FFFFFF;
 
-  for (size_t i = 0; i < rows; i++)
-    for (size_t j = 0; j < cols; j++) {
-      const size_t block = j / DIM;
-      const acc_t acc_value = apply_pre_activation_acc(gemmini_state.accumulator.at(src_row + block * DIM + i).at(j % DIM));
-      const elem_t activated = apply_activation_acc(acc_scale(acc_value, gemmini_state.acc_shift));
-      gemmini_state.spad.at(dst_base + (block * DIM + i) * step).at(j % DIM) = round_to_bf16(activated);
-    }
-#else
-  (void)rs1; (void)rs2;   // MX builds model the spad output inside mx_loop_ws_spad
-#endif
+    for (size_t i = 0; i < rows; i++)
+      for (size_t j = 0; j < cols; j++) {
+        const size_t block = j / dim;
+        const acc_t acc_value = apply_pre_activation_acc(gemmini_state.accumulator.at(src_row + block * dim + i).at(j % dim));
+        const elem_t activated = apply_activation_acc(acc_scale(acc_value, gemmini_state.acc_shift));
+        gemmini_state.spad.at(dst_base + (block * dim + i) * step).at(j % dim) = round_to_bf16(activated);
+      }
+  } else {
+    (void)rs1; (void)rs2;   // MX builds model the spad output inside mx_loop_ws_spad
+  }
 }
 
 // C in the accumulator: BF16 output only; the loop computes into mx_acc_smem in place of mx_smem.
-bool gemmini_t::mx_mvout_acc(reg_t dram_addr, uint32_t row, size_t rows, size_t cols) {
-  const uint32_t Ib = (gemmini_state.mx_acc_M + 2 * DIM - 1) / (2 * DIM), Jb = (gemmini_state.mx_acc_N + 2 * DIM - 1) / (2 * DIM);
-  if (!gemmini_state.mx_acc_valid || row < gemmini_state.mx_acc_row || row >= gemmini_state.mx_acc_row + Ib * Jb * DIM)
+template <class Tr>
+bool gemmini_t<Tr>::mx_mvout_acc(reg_t dram_addr, uint32_t row, size_t rows, size_t cols) {
+  const uint32_t Ib = (gemmini_state.mx_acc_M + 2 * dim - 1) / (2 * dim), Jb = (gemmini_state.mx_acc_N + 2 * dim - 1) / (2 * dim);
+  if (!gemmini_state.mx_acc_valid || row < gemmini_state.mx_acc_row || row >= gemmini_state.mx_acc_row + Ib * Jb * dim)
     return false;
-  const uint32_t off = row - gemmini_state.mx_acc_row, blk = off / DIM;
-  const size_t r0 = (size_t)(blk / Jb) * 2 * DIM + 2 * (off % DIM), c0 = (size_t)(blk % Jb) * 2 * DIM;
-  const size_t base = (size_t)gemmini_state.mx_acc_row * DIM, N = gemmini_state.mx_acc_N;
-  const bool relu = gemmini_state.acc_act == gemmini_state_t::RELU;
+  const uint32_t off = row - gemmini_state.mx_acc_row, blk = off / dim;
+  const size_t r0 = (size_t)(blk / Jb) * 2 * dim + 2 * (off % dim), c0 = (size_t)(blk % Jb) * 2 * dim;
+  const size_t base = (size_t)gemmini_state.mx_acc_row * dim, N = gemmini_state.mx_acc_N;
+  const bool relu = gemmini_state.acc_act == gemmini_enums_t::RELU;
   for (size_t i = 0; i < rows && r0 + i < gemmini_state.mx_acc_M; i++)
     for (size_t j = 0; j < 2 * cols && c0 + j < N; j++) {   // 2 BF16 per 32-bit acc column
       uint16_t v = gemmini_state.mx_acc_smem[base + (r0 + i) * N + c0 + j];
@@ -1705,12 +1748,13 @@ bool gemmini_t::mx_mvout_acc(reg_t dram_addr, uint32_t row, size_t rows, size_t 
   return true;
 }
 
-void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   using namespace mx;
   if ((rs2 >> 63) & 1) {   // C address bit 31: output to the accumulator
     if (gemmini_state.mx_out_fmt != 3) { printf("MX LOOP_WS: accumulator C needs BF16 output\n"); exit(1); }
     const uint32_t row = (uint32_t)(rs2 >> 32) & 0x3FFFFFF;
-    const size_t need = (size_t)row * DIM + (size_t)gemmini_state.loop_ws_I * DIM * gemmini_state.loop_ws_J * DIM;
+    const size_t need = (size_t)row * dim + (size_t)gemmini_state.loop_ws_I * dim * gemmini_state.loop_ws_J * dim;
     if (gemmini_state.mx_acc_smem.size() < need) gemmini_state.mx_acc_smem.resize(need, 0);
     gemmini_state.mx_smem.swap(gemmini_state.mx_acc_smem);
     gemmini_state.mx_acc_dest = true;   // no spad store
@@ -1719,8 +1763,8 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     gemmini_state.mx_smem.swap(gemmini_state.mx_acc_smem);
     gemmini_state.mx_acc_valid = true;
     gemmini_state.mx_acc_row = row;
-    gemmini_state.mx_acc_M = (uint32_t)gemmini_state.loop_ws_I * DIM;
-    gemmini_state.mx_acc_N = (uint32_t)gemmini_state.loop_ws_J * DIM;
+    gemmini_state.mx_acc_M = (uint32_t)gemmini_state.loop_ws_I * dim;
+    gemmini_state.mx_acc_N = (uint32_t)gemmini_state.loop_ws_J * dim;
     return;
   }
   gemmini_state.mx_loop_spad_marker = true;
@@ -1743,21 +1787,22 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     if (wgtf == 2) return fp4_e2m1_decode(nib);
     const int Gw = gemmini_state.mx_lut_update_granularity;
     // per-K-block codebook sets (lut_kb): set = this k tile's 32-wide K-block
-    const size_t set = gemmini_state.mx_lut_kb ? (size_t)k_outer * DIM / 32 * gemmini_state.mx_lut_kb_cbs : 0;
+    const size_t set = gemmini_state.mx_lut_kb ? (size_t)k_outer * dim / 32 * gemmini_state.mx_lut_kb_cbs : 0;
     const uint8_t code = gemmini_state.mx_lut_b[(set + (size_t)(bcol >> Gw)) * 16 + nib];
     if (wgtf == 0) return gemmini_state.mx_wgt_altfmt ? fp8_e5m2_decode(code) : fp8_e4m3_decode(code);
     return gemmini_state.mx_wgt_altfmt ? fp6_e2m3_decode(code) : fp6_e3m2_decode(code);
   };
 
-  int8_t prod_e[DIM], prod_m[DIM], acc_e[DIM], acc_m[DIM];
-  for (int kk = 0; kk < DIM; kk++) {
+  std::vector<int8_t> prod_e(dim), prod_m(dim), acc_e(dim), acc_m(dim);
+  std::vector<float> A_col_buf(2 * dim), B_row_buf(2 * dim);   // one K column of A / K row of B
+  for (int kk = 0; kk < dim; kk++) {
     prod_e[kk] = mesh_prod[kk][0]; prod_m[kk] = mesh_prod[kk][1];
     acc_e[kk] = mesh_acc[kk][0]; acc_m[kk] = mesh_acc[kk][1];
   }
   const int GROUP = 32;
-  const size_t smem_base = (size_t)C_spad * DIM;
+  const size_t smem_base = (size_t)C_spad * dim;
   // store activation applies on the acc read path; the accumulator keeps pre-ReLU sums
-  const bool out_relu = gemmini_state.acc_act == gemmini_state_t::RELU;
+  const bool out_relu = gemmini_state.acc_act == gemmini_enums_t::RELU;
   auto relu_bf16 = [&](uint16_t v) -> uint16_t { return (out_relu && (v & 0x8000)) ? 0 : v; };
 
   // without ex_accumulate, zero the C region first so it overwrites instead of adding (as loop_ws)
@@ -1790,12 +1835,12 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     const size_t W = (gemmini_state.mx_out_fmt == 3) ? out_elems        // BF16: 1 u16/elem
                    : out_e4m3_single                 ? out_elems / 2     // E4M3-single: 1 byte/elem
                    :                                    out_elems / 4;   // 4-bit LUT / FP4: 0.5 byte/elem
-    const size_t need = (size_t)C_spad + (2 * W + DIM - 1) / DIM + 1;
+    const size_t need = (size_t)C_spad + (2 * W + dim - 1) / dim + 1;
     if (gemmini_state.spad.size() < need)
-      gemmini_state.spad.resize(need, std::vector<elem_t>(DIM, 0));
+      gemmini_state.spad.resize(need, std::vector<elem_t>(dim, 0));
     // LOOP_WS_REQUANT_TILED: requant output in the operand-A tiled layout so the next matmul reads it in place
     const bool tiled = gemmini_state.mx_loop_reuse_tiled && (gemmini_state.mx_out_fmt != 3);
-    const size_t tiles_N = (size_t)N_out / (size_t)DIM;
+    const size_t tiles_N = (size_t)N_out / (size_t)dim;
     for (size_t w = 0; w < W; w++) {
       const uint16_t v = gemmini_state.mx_out_fmt == 3 ? relu_bf16(gemmini_state.mx_smem[smem_base + w])
                                                        : gemmini_state.mx_smem[smem_base + w];
@@ -1805,11 +1850,11 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
         size_t row, col;
         if (tiled) {
           const size_t hw = k / (size_t)N_out, c = k % (size_t)N_out;
-          row = (size_t)C_spad + ((hw / DIM) * tiles_N + c / DIM) * DIM + (hw % DIM);
-          col = c % (size_t)DIM;
+          row = (size_t)C_spad + ((hw / dim) * tiles_N + c / dim) * dim + (hw % dim);
+          col = c % (size_t)dim;
         } else {
-          row = (size_t)C_spad + k / DIM;
-          col = k % DIM;
+          row = (size_t)C_spad + k / dim;
+          col = k % dim;
         }
         gemmini_state.spad[row][col] = byte;
       }
@@ -1923,9 +1968,9 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   if (actf == 0 && !gemmini_state.mx_fp8_altfmt && !gemmini_state.mx_lut_a_loaded) {
     // E4M3-single act (1 row/lane) x single weight (DIM-wide tile) or quad weight (2*DIM-wide)
     const bool wgt_quad = (wgtf != 0) || gemmini_state.mx_wgt_altfmt || gemmini_state.mx_lut_b_loaded;
-    const int TM = DIM;
-    const int TN = wgt_quad ? 2*DIM : DIM;
-    const uint32_t B_sp = gemmini_state.mx_loop_b_spad - (uint32_t)TK * TJ * DIM;
+    const int TM = dim;
+    const int TN = wgt_quad ? 2*dim : dim;
+    const uint32_t B_sp = gemmini_state.mx_loop_b_spad - (uint32_t)TK * TJ * dim;
     const int M_DIM = TI * TM;
     const int N_DIM = TJ * TN;
     clear_smem_if_overwrite(M_DIM, N_DIM);
@@ -1933,7 +1978,7 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     // single x single: RTL ScaleFactorMem address, tile counters wrap at CONFIG_SCALE_MEM bounds and persist across loops
     const bool sc_rtl = !wgt_quad;
     int sc_kshift = 0;
-    while ((DIM << sc_kshift) < GROUP) sc_kshift++;
+    while ((dim << sc_kshift) < GROUP) sc_kshift++;
     const size_t SC_HALF = 4096;
     const uint16_t sc_lbi = gemmini_state.mx_tiles_I ? gemmini_state.mx_tiles_I : 1;
     const uint16_t sc_lbj = gemmini_state.mx_tiles_J ? gemmini_state.mx_tiles_J : 1;
@@ -1941,17 +1986,17 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
     uint16_t &sc_ci = gemmini_state.mx_sc_ci, &sc_cj = gemmini_state.mx_sc_cj, &sc_ck = gemmini_state.mx_sc_ck;
 
     for (uint16_t k_outer = 0; k_outer < TK; k_outer++) {
-      const size_t group = (size_t)(k_outer * DIM) / GROUP;
+      const size_t group = (size_t)(k_outer * dim) / GROUP;
       for (uint16_t j = 0; j < TJ; j++) {
         for (uint16_t i = 0; i < TI; i++) {
-          const uint32_t A_t = A_sp + (i * TK + k_outer) * DIM;
-          const uint32_t B_t = B_sp + (k_outer * TJ + j) * DIM;
+          const uint32_t A_t = A_sp + (i * TK + k_outer) * dim;
+          const uint32_t B_t = B_sp + (k_outer * TJ + j) * dim;
           const size_t sc_kb = (size_t)(sc_ck >> sc_kshift);
-          const size_t sc_a = gemmini_state.mx_scale_act_sel * SC_HALF + ((size_t)sc_lbi * sc_kb + sc_ci) * DIM;
-          const size_t sc_b = gemmini_state.mx_scale_wgt_sel * SC_HALF + ((size_t)sc_lbj * sc_kb + sc_cj) * DIM;
+          const size_t sc_a = gemmini_state.mx_scale_act_sel * SC_HALF + ((size_t)sc_lbi * sc_kb + sc_ci) * dim;
+          const size_t sc_b = gemmini_state.mx_scale_wgt_sel * SC_HALF + ((size_t)sc_lbj * sc_kb + sc_cj) * dim;
           std::vector<std::vector<float>> Ct(TM, std::vector<float>(TN, 0.0f));
-          for (int kk = 0; kk < DIM; kk++) {
-            float A_col[DIM], B_row[2*DIM];
+          for (int kk = 0; kk < dim; kk++) {
+            float *A_col = A_col_buf.data(), *B_row = B_row_buf.data();
             for (int r = 0; r < TM; r++)
               A_col[r] = mx_single_decode(gemmini_state.spad.at(A_t + r).at(kk), gemmini_state.mx_act_fp6d);
             for (int c = 0; c < TN; c++) {
@@ -2027,9 +2072,9 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   if (actf == 1 || (actf == 0 && (gemmini_state.mx_lut_a_loaded || gemmini_state.mx_fp8_altfmt))) {
     // quad LUT act (2 rows/lane, 4-bit indices) x quad weight or E4M3-single weight
     const bool wgt_single = (wgtf == 0) && !gemmini_state.mx_wgt_altfmt && !gemmini_state.mx_lut_b_loaded;
-    const int TM = 2*DIM;
-    const int TN = wgt_single ? DIM : 2*DIM;
-    const uint32_t B_sp = gemmini_state.mx_loop_b_spad - (uint32_t)TK * TJ * DIM;
+    const int TM = 2*dim;
+    const int TN = wgt_single ? dim : 2*dim;
+    const uint32_t B_sp = gemmini_state.mx_loop_b_spad - (uint32_t)TK * TJ * dim;
     const int M_DIM = TI * TM;
     const int N_DIM = TJ * TN;
     clear_smem_if_overwrite(M_DIM, N_DIM);
@@ -2040,14 +2085,14 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
       : (gemmini_state.mx_fp8_altfmt ? fp6_e2m3_decode : fp6_e3m2_decode);
 
     for (uint16_t k_outer = 0; k_outer < TK; k_outer++) {
-      const size_t group = (size_t)(k_outer * DIM) / GROUP;
+      const size_t group = (size_t)(k_outer * dim) / GROUP;
       for (uint16_t j = 0; j < TJ; j++) {
         for (uint16_t i = 0; i < TI; i++) {
-          const uint32_t A_t = A_sp + (i * TK + k_outer) * DIM;
-          const uint32_t B_t = B_sp + (k_outer * TJ + j) * DIM;
+          const uint32_t A_t = A_sp + (i * TK + k_outer) * dim;
+          const uint32_t B_t = B_sp + (k_outer * TJ + j) * dim;
           std::vector<std::vector<float>> Ct(TM, std::vector<float>(TN, 0.0f));
-          for (int kk = 0; kk < DIM; kk++) {
-            float A_col[2*DIM], B_row[2*DIM];
+          for (int kk = 0; kk < dim; kk++) {
+            float *A_col = A_col_buf.data(), *B_row = B_row_buf.data();
             for (int m = 0; m < TM; m++) {
               uint8_t byte = (uint8_t)gemmini_state.spad.at(A_t + (m >> 1)).at(kk);
               uint8_t nib = (m & 1) ? ((byte >> 4) & 0xF) : (byte & 0xF);
@@ -2178,22 +2223,22 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   if (actf == 2) {
     // FP4 act (quad, 2 rows/lane) x quad weight or E4M3-single weight
     const bool wgt_single = (wgtf == 0) && !gemmini_state.mx_wgt_altfmt && !gemmini_state.mx_lut_b_loaded;
-    const int TM = 2*DIM;
-    const int TN = wgt_single ? DIM : 2*DIM;
-    const uint32_t B_sp = gemmini_state.mx_loop_b_spad - (uint32_t)TK * TJ * DIM;
+    const int TM = 2*dim;
+    const int TN = wgt_single ? dim : 2*dim;
+    const uint32_t B_sp = gemmini_state.mx_loop_b_spad - (uint32_t)TK * TJ * dim;
     const int M_DIM = TI * TM;
     const int N_DIM = TJ * TN;
     clear_smem_if_overwrite(M_DIM, N_DIM);
 
     for (uint16_t k_outer = 0; k_outer < TK; k_outer++) {
-      const size_t group = (size_t)(k_outer * DIM) / GROUP;
+      const size_t group = (size_t)(k_outer * dim) / GROUP;
       for (uint16_t j = 0; j < TJ; j++) {
         for (uint16_t i = 0; i < TI; i++) {
-          const uint32_t A_t = A_sp + (i * TK + k_outer) * DIM;
-          const uint32_t B_t = B_sp + (k_outer * TJ + j) * DIM;
+          const uint32_t A_t = A_sp + (i * TK + k_outer) * dim;
+          const uint32_t B_t = B_sp + (k_outer * TJ + j) * dim;
           std::vector<std::vector<float>> Ct(TM, std::vector<float>(TN, 0.0f));
-          for (int kk = 0; kk < DIM; kk++) {
-            float A_col[2*DIM], B_row[2*DIM];
+          for (int kk = 0; kk < dim; kk++) {
+            float *A_col = A_col_buf.data(), *B_row = B_row_buf.data();
             for (int m = 0; m < TM; m++) {
               uint8_t byte = (uint8_t)gemmini_state.spad.at(A_t + (m >> 1)).at(kk);
               uint8_t nib = (m & 1) ? ((byte >> 4) & 0xF) : (byte & 0xF);
@@ -2242,7 +2287,8 @@ void gemmini_t::mx_loop_ws_spad(reg_t rs1, reg_t rs2) {
   }
 }
 
-void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_conv_ws(reg_t rs1, reg_t rs2) {
   const bool no_bias = rs1 & 1;
   const bool wrot180 = (rs1 >> 1) & 1;
   const bool trans_output_1203 = (rs1 >> 2) & 1;
@@ -2328,8 +2374,8 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
   const int16_t irows = input_dilated ? irows_unpadded + UNDILATED(upad) + UNDILATED(dpad) : irows_without_dilation;
   const int16_t icols = input_dilated ? icols_unpadded + UNDILATED(lpad) + UNDILATED(rpad) : icols_without_dilation;
 
-  const int out_channels_per_bank = ochs / DIM + (ochs % DIM != 0);
-  const int in_channels_per_bank = kchs / DIM + (kchs % DIM != 0);
+  const int out_channels_per_bank = ochs / dim + (ochs % dim != 0);
+  const int in_channels_per_bank = kchs / dim + (kchs % dim != 0);
   const int B_rows = trans_weight_0132 ?
       in_channels_per_bank * kcols * krows * ochs :
       out_channels_per_bank * kcols * krows * kchs;
@@ -2338,17 +2384,17 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
   static uint32_t C_sp_addr_row = 0;
 
   uint32_t A_sp_addr_start = 0;
-  uint32_t B_sp_addr_start = BANK_NUM * BANK_ROWS / 2 - B_rows;
+  uint32_t B_sp_addr_start = sp_rows / 2 - B_rows;
   const uint32_t D_sp_addr_start = (1 << (ADDR_LEN - 1)) + D_sp_addr_row;
   const uint32_t C_sp_addr_start = (3 << (ADDR_LEN - 2)) + C_sp_addr_row;
-  if(a_spad_id == 2) A_sp_addr_start = (BANK_NUM * BANK_ROWS) / 2;
-  if(b_spad_id == 2) B_sp_addr_start = (BANK_NUM * BANK_ROWS) - B_rows;
+  if(a_spad_id == 2) A_sp_addr_start = sp_rows / 2;
+  if(b_spad_id == 2) B_sp_addr_start = sp_rows - B_rows;
   if (bias != 0) {
-    D_sp_addr_row = (D_sp_addr_row + ACC_ROWS / 2) % ACC_ROWS;
+    D_sp_addr_row = (D_sp_addr_row + acc_rows / 2) % acc_rows;
   }
 
   if (output != 0) {
-    C_sp_addr_row = (C_sp_addr_row + ACC_ROWS / 2) % ACC_ROWS;
+    C_sp_addr_row = (C_sp_addr_row + acc_rows / 2) % acc_rows;
   }
 
   const uint32_t GARBAGE_ADDR = ~0;
@@ -2357,8 +2403,8 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
   if (bias != 0) {
     // TODO we probably don't need quite this many nested loops for this part
 
-    const int max_ochs_per_mvin = ochs < MAX_BLOCK_LEN_ACC * DIM ? ochs :
-      MAX_BLOCK_LEN_ACC * DIM;
+    const int max_ochs_per_mvin = ochs < max_block_len_acc * dim ? ochs :
+      max_block_len_acc * dim;
 
     // gemmini_extended4_config_ld(0, MVIN_SCALE_IDENTITY, false, batches * orows * ocols, 2);
     config(((uint64_t)scale_t_to_scale_t_bits(MVIN_SCALE_IDENTITY) << 32) |
@@ -2369,13 +2415,13 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
 
     for (int b = 0; b < batches; b++)
       for (int orow = 0; orow < orows; orow++)
-        for (int ocol = 0; ocol < ocols; ocol += DIM) {
-          const int I = ocols - ocol > DIM ? DIM : ocols - ocol;
+        for (int ocol = 0; ocol < ocols; ocol += dim) {
+          const int I = ocols - ocol > dim ? dim : ocols - ocol;
 
           for (int och = 0; och < ochs; och += max_ochs_per_mvin) {
             const int J = ochs - och > max_ochs_per_mvin ? max_ochs_per_mvin : ochs - och;
 
-            const uint32_t D_sp_addr = D_sp_addr_start + (och / DIM) * batches * orows * ocols + b * orows * ocols + orow * ocols + ocol;
+            const uint32_t D_sp_addr = D_sp_addr_start + (och / dim) * batches * orows * ocols + b * orows * ocols + orow * ocols + ocol;
 
             mvin(no_bias ? 0 : bias + och * sizeof(acc_t),
               ((uint64_t)I << 48) | ((uint64_t)J << 32) | D_sp_addr,
@@ -2389,11 +2435,11 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
 
   // mvin input
   if(input != 0){
-    int16_t max_chs_per_mvin = ichs < MAX_BLOCK_LEN * DIM ? ichs :
-      MAX_BLOCK_LEN * DIM;
+    int16_t max_chs_per_mvin = ichs < max_block_len * dim ? ichs :
+      max_block_len * dim;
     if (trans_input_3120) {
-      max_chs_per_mvin = batches < MAX_BLOCK_LEN * DIM ? batches :
-        MAX_BLOCK_LEN * DIM;
+      max_chs_per_mvin = batches < max_block_len * dim ? batches :
+        max_block_len * dim;
     }
 
     const uint32_t dram_stride = trans_input_3120 ?
@@ -2421,12 +2467,12 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
         for (int16_t icol = -UNDILATED(lpad); icol < icols_unpadded + UNDILATED(rpad);) {
           // TODO There might be some unnecessary mvins here at the edge of the image
 
-          int16_t I = icols_unpadded - icol > US(DIM) ? US(DIM) : icols_unpadded - icol;
+          int16_t I = icols_unpadded - icol > US(dim) ? US(dim) : icols_unpadded - icol;
 
           if (icol < 0) {
-            I = -icol > DIM ? DIM : -icol;
+            I = -icol > dim ? dim : -icol;
           } else if (icol >= icols_unpadded) {
-            I = icols_unpadded + UNDILATED(rpad) - icol > DIM ? DIM : icols_unpadded + UNDILATED(rpad) - icol;
+            I = icols_unpadded + UNDILATED(rpad) - icol > dim ? dim : icols_unpadded + UNDILATED(rpad) - icol;
           }
 
           const int16_t icol_padded = icol + UNDILATED(lpad);
@@ -2439,9 +2485,9 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
                 max_chs_per_mvin : batches - b;
             }
 
-            uint32_t A_sp_addr = A_sp_addr_start + (ich / DIM) * spad_stride + b * DS(irows) * DS(icols) + DS(irow_padded) * DS(icols) + DS(icol_padded);
+            uint32_t A_sp_addr = A_sp_addr_start + (ich / dim) * spad_stride + b * DS(irows) * DS(icols) + DS(irow_padded) * DS(icols) + DS(icol_padded);
             if (trans_input_3120) {
-              A_sp_addr = A_sp_addr_start + (b / DIM) * spad_stride + ich * DS(irows) * DS(icols) + DS(irow_padded) * DS(icols) + DS(icol_padded);
+              A_sp_addr = A_sp_addr_start + (b / dim) * spad_stride + ich * DS(irows) * DS(icols) + DS(irow_padded) * DS(icols) + DS(icol_padded);
             }
 
             const bool is_zeros = irow < 0 || irow >= irows_unpadded || icol < 0 || icol >= icols_unpadded;
@@ -2468,11 +2514,11 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
 
   // mvin weights
   if (weights != 0){
-    uint16_t max_chs_per_mvin = ochs < MAX_BLOCK_LEN * DIM ? ochs :
-      MAX_BLOCK_LEN * DIM;
+    uint16_t max_chs_per_mvin = ochs < max_block_len * dim ? ochs :
+      max_block_len * dim;
     if (trans_weight_0132) {
-      max_chs_per_mvin = kchs < MAX_BLOCK_LEN * DIM ? kchs :
-          MAX_BLOCK_LEN * DIM;
+      max_chs_per_mvin = kchs < max_block_len * dim ? kchs :
+          max_block_len * dim;
     }
 
     size_t dram_stride = weight_stride * sizeof(elem_dram_t);
@@ -2494,23 +2540,23 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
       (1 << 3) | 1,
       dram_stride);
 
-    const size_t och_it = trans_weight_0132 ? DIM : max_chs_per_mvin;
-    const size_t kch_it = trans_weight_0132 ? max_chs_per_mvin : DIM;
+    const size_t och_it = trans_weight_0132 ? dim : max_chs_per_mvin;
+    const size_t kch_it = trans_weight_0132 ? max_chs_per_mvin : dim;
 
     for (uint16_t och = 0; och < ochs; och += och_it) {
       for (uint16_t krow = 0; krow < krows; krow++)
         for (uint16_t kcol = 0; kcol < kcols; kcol++)
           for (uint16_t kch = 0; kch < kchs; kch += kch_it) {
-            uint16_t K = kchs - kch > DIM ? DIM : kchs - kch;
+            uint16_t K = kchs - kch > dim ? dim : kchs - kch;
             uint16_t J = ochs - och > max_chs_per_mvin ? max_chs_per_mvin : ochs - och;
             if (trans_weight_0132) {
-              K = ochs - och > DIM ? DIM : ochs - och;
+              K = ochs - och > dim ? dim : ochs - och;
               J = kchs - kch > max_chs_per_mvin ? max_chs_per_mvin : kchs - kch;
             }
 
-            uint32_t B_sp_addr = B_sp_addr_start + (och / DIM) * krows * kcols * kchs + krow * kcols * kchs + kcol * kchs + kch;
+            uint32_t B_sp_addr = B_sp_addr_start + (och / dim) * krows * kcols * kchs + krow * kcols * kchs + kcol * kchs + kch;
             if (trans_weight_0132) {
-              B_sp_addr = B_sp_addr_start + (kch / DIM) * krows * kcols * ochs + krow * kcols * ochs + kcol * ochs + och;
+              B_sp_addr = B_sp_addr_start + (kch / dim) * krows * kcols * ochs + krow * kcols * ochs + kcol * ochs + och;
             }
 
             auto w = weights + ((krow*kernel_dim*in_channels + kcol*in_channels + kch) * weight_stride + och)*sizeof(elem_dram_t);
@@ -2535,8 +2581,8 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
 
   // Compute
   {
-    const int b_it = trans_input_3120 ? DIM : 1;
-    const int ocol_it = trans_input_3120 ? 1 : (DIM << input_dilated);
+    const int b_it = trans_input_3120 ? dim : 1;
+    const int ocol_it = trans_input_3120 ? 1 : (dim << input_dilated);
 
     if (trans_input_3120) {
       // gemmini_extended3_config_ex(0, 0, 0, 0, 0, orows * ocols, irows * icols, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true);
@@ -2547,10 +2593,10 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
         ((uint64_t)c_stride << 48));
     }
 
-    for (uint16_t och = 0; och < ochs; och += DIM) {
+    for (uint16_t och = 0; och < ochs; och += dim) {
       for (uint16_t krow = 0; krow < krows; krow++) {
         for (uint16_t kcol = 0; kcol < kcols; kcol += max_pixels_per_row) {
-          for (uint16_t kch = 0; kch < kchs; kch += DIM) {
+          for (uint16_t kch = 0; kch < kchs; kch += dim) {
             bool new_weights = true;
 
             for (uint16_t b = 0; b < batches; b += b_it) {
@@ -2568,7 +2614,7 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
                   const uint16_t irow = UNDILATED(orow * stride + krow * kernel_dilation);
                   const uint16_t icol = UNDILATED(ocol * stride + kcol * kernel_dilation);
 
-                  const uint32_t C_sp_addr = C_sp_addr_start + (och / DIM) * batches * orows * ocols + b * orows * ocols + orow * ocols + ocol;
+                  const uint32_t C_sp_addr = C_sp_addr_start + (och / dim) * batches * orows * ocols + b * orows * ocols + orow * ocols + ocol;
 
                   const uint8_t pixels = kcols - kcol > max_pixels_per_row ?
                     max_pixels_per_row : kcols - kcol;
@@ -2584,25 +2630,25 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
                   //   - J = och
                   //   - K = kch
 
-                  uint16_t I = UNDILATED(ocols - ocol > (DIM << input_dilated) ? (DIM << input_dilated) : ocols - ocol);
-                  const uint16_t J = ochs - och > DIM ? DIM : ochs - och;
-                  const uint16_t K = pixels * (kchs - kch > DIM ? DIM : kchs - kch);
+                  uint16_t I = UNDILATED(ocols - ocol > (dim << input_dilated) ? (dim << input_dilated) : ocols - ocol);
+                  const uint16_t J = ochs - och > dim ? dim : ochs - och;
+                  const uint16_t K = pixels * (kchs - kch > dim ? dim : kchs - kch);
 
                   if (trans_input_3120) {
-                    I = batches - b > DIM ? DIM : batches - b;
+                    I = batches - b > dim ? dim : batches - b;
                   }
 
-                  uint32_t A_sp_addr = A_sp_addr_start + (kch / DIM) * batches * DS(irows) * DS(icols) + b * DS(irows) * DS(icols) + DS(irow) * DS(icols) + DS(icol);
+                  uint32_t A_sp_addr = A_sp_addr_start + (kch / dim) * batches * DS(irows) * DS(icols) + b * DS(irows) * DS(icols) + DS(irow) * DS(icols) + DS(icol);
                   if (trans_input_3120) {
-                    A_sp_addr = A_sp_addr_start + (b / DIM) * kchs * DS(irows) * DS(icols) + kch * DS(irows) * DS(icols) + DS(irow) * DS(icols) + DS(icol);
+                    A_sp_addr = A_sp_addr_start + (b / dim) * kchs * DS(irows) * DS(icols) + kch * DS(irows) * DS(icols) + DS(irow) * DS(icols) + DS(icol);
                   }
 
                   const int krow_ = wrot180 ? krows - krow - 1 : krow;
                   const int kcol_ = wrot180 ? kcols - kcol - 1 : kcol;
 
-                  uint32_t B_sp_addr = B_sp_addr_start + (och / DIM) * krows * kcols * kchs + krow_ * kcols * kchs + kcol_ * kchs + kch;
+                  uint32_t B_sp_addr = B_sp_addr_start + (och / dim) * krows * kcols * kchs + krow_ * kcols * kchs + kcol_ * kchs + kch;
                   if (trans_weight_0132) {
-                    B_sp_addr = B_sp_addr_start + (kch / DIM) * krows * kcols * ochs + krow_ * kcols * ochs + kcol_ * ochs + och;
+                    B_sp_addr = B_sp_addr_start + (kch / dim) * krows * kcols * ochs + krow_ * kcols * ochs + kcol_ * ochs + och;
                   }
 
                   const uint32_t pre_sp_addr = new_weights ? B_sp_addr : GARBAGE_ADDR;
@@ -2645,13 +2691,13 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
   if (output != 0 && no_pool) {
     for (uint16_t b = 0; b < batches; b++)
       for (uint16_t orow = 0; orow < orows; orow++)
-        for (uint16_t ocol = 0; ocol < ocols; ocol += DIM) {
-          const uint16_t I = ocols - ocol > DIM ? DIM : ocols - ocol;
+        for (uint16_t ocol = 0; ocol < ocols; ocol += dim) {
+          const uint16_t I = ocols - ocol > dim ? dim : ocols - ocol;
 
-          for (uint16_t och = 0; och < ochs; och += DIM) {
-            const uint16_t J = ochs - och > DIM ? DIM : ochs - och;
+          for (uint16_t och = 0; och < ochs; och += dim) {
+            const uint16_t J = ochs - och > dim ? dim : ochs - och;
 
-            const uint32_t C_sp_addr = C_sp_addr_start + (och / DIM) * batches * orows * ocols + b * orows * ocols + orow * ocols + ocol;
+            const uint32_t C_sp_addr = C_sp_addr_start + (och / dim) * batches * orows * ocols + b * orows * ocols + orow * ocols + ocol;
 
             auto out = output + ((b*out_row_dim*out_col_dim + orow*out_col_dim + ocol) * out_stride + och) * sizeof(elem_dram_t);
             if (trans_output_1203) {
@@ -2682,10 +2728,10 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
       (out_stride * sizeof(elem_dram_t)));
 
     for (int b = 0; b < batches; b++) {
-      for (int poch = 0; poch < pochs; poch += DIM) {
-        const int channels = poch + DIM >= pochs ? pochs - poch : DIM;
+      for (int poch = 0; poch < pochs; poch += dim) {
+        const int channels = poch + dim >= pochs ? pochs - poch : dim;
 
-        const uint32_t C_sp_addr = C_sp_addr_start + (poch / DIM) * batches * orows * ocols + b * orows * ocols;
+        const uint32_t C_sp_addr = C_sp_addr_start + (poch / dim) * batches * orows * ocols + b * orows * ocols;
 
         mvout(output + ((b * pool_out_row_dim * pool_out_col_dim)*out_stride + poch) * sizeof(elem_dram_t),
           ((uint64_t)channels << 32) | C_sp_addr);
@@ -2701,7 +2747,8 @@ void gemmini_t::loop_conv_ws(reg_t rs1, reg_t rs2) {
   }
 }
 
-void gemmini_t::loop_conv_ws_config_1(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_conv_ws_config_1(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_batch_size = rs1 & 0xFFFF;
   gemmini_state.loop_conv_ws_in_row_dim = (rs1 >> 16) & 0xFFFF;
   gemmini_state.loop_conv_ws_in_channels = (rs1 >> 32) & 0xFFFF;
@@ -2714,7 +2761,8 @@ void gemmini_t::loop_conv_ws_config_1(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_padding = (rs2 >> 56) & 0xFF;
 }
 
-void gemmini_t::loop_conv_ws_config_2(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_conv_ws_config_2(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_kernel_dim = (rs1 >> 48) & 0xFFFF;
   gemmini_state.loop_conv_ws_pool_out_col_dim = (rs1 >> 32) & 0xFFFF;
   gemmini_state.loop_conv_ws_pool_size = (rs1 >> 16) & 0xFFFF;
@@ -2727,7 +2775,8 @@ void gemmini_t::loop_conv_ws_config_2(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_pochs = rs2 & 0xFFFF;
 }
 
-void gemmini_t::loop_conv_ws_config_3(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_conv_ws_config_3(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_krows = (rs1 >> 48) & 0xFFFF;
   gemmini_state.loop_conv_ws_kcols = (rs1 >> 32) & 0xFFFF;
   gemmini_state.loop_conv_ws_kchs = (rs1 >> 16) & 0xFFFF;
@@ -2740,7 +2789,8 @@ void gemmini_t::loop_conv_ws_config_3(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_in_col_dim = rs2 & 0xFFFF;
 }
 
-void gemmini_t::loop_conv_ws_config_4(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_conv_ws_config_4(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_orows = (rs1  >> 48) & 0xFFFF;
   gemmini_state.loop_conv_ws_prad = (rs1 >> 32) & 0xFFFF;
   gemmini_state.loop_conv_ws_pupad = (rs1 >> 21) & 0xFF;
@@ -2753,25 +2803,28 @@ void gemmini_t::loop_conv_ws_config_4(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_ocols = rs2 & 0xFFFF;
 }
 
-void gemmini_t::loop_conv_ws_config_5(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_conv_ws_config_5(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_weights = rs1;
   gemmini_state.loop_conv_ws_output = rs2;
 }
 
-void gemmini_t::loop_conv_ws_config_6(reg_t rs1, reg_t rs2) {
+template <class Tr>
+void gemmini_t<Tr>::loop_conv_ws_config_6(reg_t rs1, reg_t rs2) {
   gemmini_state.loop_conv_ws_bias = rs1;
   gemmini_state.loop_conv_ws_input = rs2;
 }
 
-reg_t gemmini_t::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
+template <class Tr>
+reg_t gemmini_t<Tr>::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
   if (!gemmini_state.resetted) {
     reset();
   }
   const auto &st = gemmini_state;
   if (insn.funct == loop_ws_funct && (((xs2 >> 9) & 1) || st.kmix || st.akmix || st.mx_scales_used || st.loop_ws_A_sc))
     require_formats();
-  if (insn.funct == mx_load_lut_funct || insn.funct == loop_ws_config_luts_funct) require(cfg.lut, "LUT");
-  if (insn.funct == vpu_exec_funct || insn.funct == spad_requant_funct) require(cfg.vpu, "VPU");
+  if (insn.funct == mx_load_lut_funct || insn.funct == loop_ws_config_luts_funct) require(cfg.lut, "feature lut");
+  if (insn.funct == vpu_exec_funct || insn.funct == spad_requant_funct) require(cfg.vpu, "feature vpu");
   if (perf.on_cmd(p, insn.funct, xs1, xs2)) return 0;   // perf mode: timed, data work skipped (gemmini_perf.cc)
   if (gemmini_state.op_in_progress)
     counter_increment_random();
@@ -2818,8 +2871,8 @@ reg_t gemmini_t::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
     if (mx_spad) {
       if (gemmini_state.loop_ws_A_sc != 0) {
         const auto quad = [&](uint8_t f, bool alt, bool lut) { return f == 1 || f == 2 || (f == 0 && (alt || lut)); };
-        const reg_t TWa = quad(gemmini_state.mx_act_fmt, gemmini_state.mx_fp8_altfmt, gemmini_state.mx_lut_a_loaded) ? 2 * DIM : DIM;
-        const reg_t TWb = quad(gemmini_state.mx_wgt_fmt, gemmini_state.mx_wgt_altfmt, gemmini_state.mx_lut_b_loaded) ? 2 * DIM : DIM;
+        const reg_t TWa = quad(gemmini_state.mx_act_fmt, gemmini_state.mx_fp8_altfmt, gemmini_state.mx_lut_a_loaded) ? 2 * dim : dim;
+        const reg_t TWb = quad(gemmini_state.mx_wgt_fmt, gemmini_state.mx_wgt_altfmt, gemmini_state.mx_lut_b_loaded) ? 2 * dim : dim;
         mx_loop_managed_scales(gemmini_state.loop_ws_I, gemmini_state.loop_ws_J, gemmini_state.loop_ws_K, TWa, TWb,
                                gemmini_state.mx_loop_slot);
       }
@@ -2940,7 +2993,8 @@ reg_t gemmini_t::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs2) {
 }
 
 #if defined(HAS_MVIN_SCALE) || defined(HAS_MVIN_ACC_SCALE)
-scale_t_bits gemmini_t::scale_t_to_scale_t_bits(scale_t scale) {
+template <class Tr>
+auto gemmini_t<Tr>::scale_t_to_scale_t_bits(scale_t scale) -> scale_t_bits {
     union {
         scale_t scale;
         scale_t_bits bits;
@@ -2950,7 +3004,8 @@ scale_t_bits gemmini_t::scale_t_to_scale_t_bits(scale_t scale) {
     return un.bits;
 }
 
-scale_t gemmini_t::scale_t_bits_to_scale_t(scale_t_bits bits) {
+template <class Tr>
+auto gemmini_t<Tr>::scale_t_bits_to_scale_t(scale_t_bits bits) -> scale_t {
     union {
         scale_t scale;
         scale_t_bits bits;
@@ -2961,7 +3016,8 @@ scale_t gemmini_t::scale_t_bits_to_scale_t(scale_t_bits bits) {
 }
 #endif
 
-acc_scale_t_bits gemmini_t::acc_scale_t_to_acc_scale_t_bits(acc_scale_t scale) {
+template <class Tr>
+acc_scale_t_bits gemmini_t<Tr>::acc_scale_t_to_acc_scale_t_bits(acc_scale_t scale) {
     union {
         acc_scale_t scale;
         acc_scale_t_bits bits;
@@ -2971,7 +3027,8 @@ acc_scale_t_bits gemmini_t::acc_scale_t_to_acc_scale_t_bits(acc_scale_t scale) {
     return un.bits;
 }
 
-acc_scale_t gemmini_t::acc_scale_t_bits_to_acc_scale_t(acc_scale_t_bits bits) {
+template <class Tr>
+acc_scale_t gemmini_t<Tr>::acc_scale_t_bits_to_acc_scale_t(acc_scale_t_bits bits) {
     union {
         acc_scale_t scale;
         acc_scale_t_bits bits;
@@ -2983,22 +3040,26 @@ acc_scale_t gemmini_t::acc_scale_t_bits_to_acc_scale_t(acc_scale_t_bits bits) {
 
 // Applying activation from PE post-shifted output to scratchpad (for OS dataflow)
 // or from accumulator to DRAM (after shifting, for WS dataflow)
-elem_t gemmini_t::apply_activation(elem_t value, enum gemmini_state_t::Activation act) {
-  if (act == gemmini_state_t::RELU) {
+template <class Tr>
+auto gemmini_t<Tr>::apply_activation(elem_t value, enum gemmini_enums_t::Activation act) -> elem_t {
+  if (act == gemmini_enums_t::RELU) {
     return value > 0 ? static_cast<elem_t>(value) : static_cast<elem_t>(0);
   } else {
     return static_cast<elem_t>(value);
   }
 }
 
-elem_t gemmini_t::apply_activation_sys(elem_t value) {
+template <class Tr>
+auto gemmini_t<Tr>::apply_activation_sys(elem_t value) -> elem_t {
   return apply_activation(value, gemmini_state.sys_act);
 }
 
-elem_t gemmini_t::apply_activation_acc(elem_t value) {
+template <class Tr>
+auto gemmini_t<Tr>::apply_activation_acc(elem_t value) -> elem_t {
   return apply_activation(value, gemmini_state.acc_act);
 }
 
+template <class acc_t>
 acc_t apply_igelu(acc_t q, acc_t qb, acc_t qc) {
   const acc_t q_sign = q < 0 ? -1 : 1;
   const acc_t q_clipped = abs(q) > (-qb) ? (-qb) : abs(q);
@@ -3008,30 +3069,34 @@ acc_t apply_igelu(acc_t q, acc_t qb, acc_t qc) {
   return q * (q_erf + qc);
 }
 
+template <class acc_t>
 acc_t apply_iexp(acc_t q, acc_t qb, acc_t qc, acc_t qln2, acc_t qln2_inv) {
-#ifdef ELEM_T_IS_FLOAT
-  const acc_t z = (acc_t) (-q * qln2_inv) / (1 << 16);
-#else
-  const acc_t z = (acc_t) (-q * qln2_inv) >> 16;
-#endif
+  constexpr bool is_float = std::is_floating_point<acc_t>::value;
+  acc_t z;
+  if constexpr (is_float) {
+    z = (acc_t) (-q * qln2_inv) / (1 << 16);
+  } else {
+    z = (acc_t) (-q * qln2_inv) >> 16;
+  }
   const acc_t qp = q + z * qln2;
   const acc_t q_exp = (qp + qb) * (qp + qb) + qc;
-#ifdef ELEM_T_IS_FLOAT
-  return q_exp / std::pow(2, z);
-#else
-  return q_exp >> z;
-#endif
+  if constexpr (is_float) {
+    return q_exp / std::pow(2, z);
+  } else {
+    return q_exp >> z;
+  }
 }
 
-acc_t gemmini_t::apply_pre_activation_acc(acc_t value) {
-  if (gemmini_state.acc_act == gemmini_state_t::IGELU) {
+template <class Tr>
+auto gemmini_t<Tr>::apply_pre_activation_acc(acc_t value) -> acc_t {
+  if (gemmini_state.acc_act == gemmini_enums_t::IGELU) {
     return apply_igelu(value, gemmini_state.igelu_qb, gemmini_state.igelu_qc);
-  } else if (gemmini_state.acc_act == gemmini_state_t::LAYERNORM) {
+  } else if (gemmini_state.acc_act == gemmini_enums_t::LAYERNORM) {
     const auto stat_id = gemmini_state.norm_stat_id;
     const auto norm_mean = gemmini_state.norm_mean[stat_id];
     const auto norm_inv_stddev = gemmini_state.norm_inv_stddev[stat_id];
     return (value - norm_mean) * norm_inv_stddev;
-  } else if (gemmini_state.acc_act == gemmini_state_t::SOFTMAX) {
+  } else if (gemmini_state.acc_act == gemmini_enums_t::SOFTMAX) {
     const auto stat_id = gemmini_state.norm_stat_id;
     const auto norm_max = gemmini_state.norm_max[stat_id];
     const auto norm_inv_sum_exp = gemmini_state.norm_inv_sum_exp[stat_id];
@@ -3042,7 +3107,8 @@ acc_t gemmini_t::apply_pre_activation_acc(acc_t value) {
   }
 }
 
-bool gemmini_t::apply_norm(const acc_t * x, size_t len, enum gemmini_state_t::NormCmd cmd) {
+template <class Tr>
+bool gemmini_t<Tr>::apply_norm(const acc_t * x, size_t len, enum gemmini_enums_t::NormCmd cmd) {
   // The return value is whether or not the command should write to main memory
 
   const auto stat_id = gemmini_state.norm_stat_id;
@@ -3062,21 +3128,21 @@ bool gemmini_t::apply_norm(const acc_t * x, size_t len, enum gemmini_state_t::No
     norm_running_max = -2147483648;
   }
 
-  norm_reset = cmd == gemmini_state_t::RESET || cmd == gemmini_state_t::MEAN || cmd == gemmini_state_t::INV_STDDEV;
+  norm_reset = cmd == gemmini_enums_t::RESET || cmd == gemmini_enums_t::MEAN || cmd == gemmini_enums_t::INV_STDDEV;
 
-  if (cmd == gemmini_state_t::SUM || cmd == gemmini_state_t::MEAN) {
+  if (cmd == gemmini_enums_t::SUM || cmd == gemmini_enums_t::MEAN) {
     for (size_t i = 0; i < len; i++)
       norm_sum += x[i];
     norm_count += len;
-  } else if (cmd == gemmini_state_t::VARIANCE || cmd == gemmini_state_t::INV_STDDEV) {
+  } else if (cmd == gemmini_enums_t::VARIANCE || cmd == gemmini_enums_t::INV_STDDEV) {
     for (size_t i = 0; i < len; i++)
       norm_sum += (x[i] - norm_mean)*(x[i] - norm_mean);
     norm_count += len;
-  } else if (cmd == gemmini_state_t::MAX) {
+  } else if (cmd == gemmini_enums_t::MAX) {
     for (size_t i = 0; i < len; i++) {
       norm_running_max = x[i] > norm_running_max ? x[i] : norm_running_max;
     }
-  } else if (cmd == gemmini_state_t::SUM_EXP || cmd == gemmini_state_t::INV_SUM_EXP) {
+  } else if (cmd == gemmini_enums_t::SUM_EXP || cmd == gemmini_enums_t::INV_SUM_EXP) {
     norm_max = norm_running_max;
     for (size_t i = 0; i < len; i++) {
       norm_sum += apply_iexp(x[i] - norm_max, gemmini_state.igelu_qb, gemmini_state.igelu_qc,
@@ -3084,100 +3150,93 @@ bool gemmini_t::apply_norm(const acc_t * x, size_t len, enum gemmini_state_t::No
     }
   }
 
-  if (cmd == gemmini_state_t::MEAN) {
+  if (cmd == gemmini_enums_t::MEAN) {
     norm_mean = norm_sum / norm_count;
-  } else if (cmd == gemmini_state_t::INV_STDDEV) {
+  } else if (cmd == gemmini_enums_t::INV_STDDEV) {
     acc_t variance = norm_sum / norm_count;
     acc_t norm_stddev = sqrt((double)variance);
     if (variance == 0) norm_stddev = 1;
     norm_inv_stddev = (acc_scale_t)1.0 / (acc_scale_t)norm_stddev;
-  } else if (cmd == gemmini_state_t::INV_SUM_EXP) {
+  } else if (cmd == gemmini_enums_t::INV_SUM_EXP) {
     norm_running_max = -2147483648;
     norm_inv_sum_exp = ((acc_scale_t) 127.0) / norm_sum;
   }
 
-  return cmd == gemmini_state_t::RESET;
+  return cmd == gemmini_enums_t::RESET;
 }
 
-enum gemmini_state_t::NormCmd gemmini_t::non_terminating_norm_cmd(enum gemmini_state_t::NormCmd cmd) {
-  if (cmd == gemmini_state_t::RESET)
-    cmd = gemmini_state_t::RESET;
-  else if (cmd == gemmini_state_t::MEAN)
-    cmd = gemmini_state_t::SUM;
-  else if (cmd == gemmini_state_t::INV_STDDEV)
-    cmd = gemmini_state_t::VARIANCE;
-  else if (cmd == gemmini_state_t::INV_SUM_EXP)
-    cmd = gemmini_state_t::SUM_EXP;
+template <class Tr>
+auto gemmini_t<Tr>::non_terminating_norm_cmd(enum gemmini_enums_t::NormCmd cmd) -> enum gemmini_enums_t::NormCmd {
+  if (cmd == gemmini_enums_t::RESET)
+    cmd = gemmini_enums_t::RESET;
+  else if (cmd == gemmini_enums_t::MEAN)
+    cmd = gemmini_enums_t::SUM;
+  else if (cmd == gemmini_enums_t::INV_STDDEV)
+    cmd = gemmini_enums_t::VARIANCE;
+  else if (cmd == gemmini_enums_t::INV_SUM_EXP)
+    cmd = gemmini_enums_t::SUM_EXP;
   return cmd;
 }
 
-#ifdef HAS_MVIN_SCALE
-elem_t gemmini_t::mvin_scale(elem_t value, scale_t scale) {
-  acc_t scaled = MVIN_SCALE(value, scale);
+template <class Tr>
+auto gemmini_t<Tr>::mvin_scale(elem_t value, scale_t scale) -> elem_t {
+  acc_t scaled = Tr::mvin_scale(value, scale);
 
-#ifndef ELEM_T_IS_FLOAT
-  // Saturate and cast element
-  const auto elem_t_max = std::numeric_limits<elem_t>::max();
-  const auto elem_t_min = std::numeric_limits<elem_t>::min();
-  scaled = scaled > elem_t_max ? elem_t_max : (scaled < elem_t_min ? elem_t_min : scaled);
-#endif
-
-  return scaled;
-}
-#endif
-
-#ifdef HAS_MVIN_ACC_SCALE
-acc_t gemmini_t::mvin_scale_acc(acc_t value, scale_acc_t scale) {
-  acc_t scaled = MVIN_SCALE_ACC(value, scale);
-
-#ifndef ELEM_T_IS_FLOAT
-  // Saturate and cast element
-  const auto elem_t_max = std::numeric_limits<acc_t>::max();
-  const auto elem_t_min = std::numeric_limits<acc_t>::min();
-  scaled = scaled > elem_t_max ? elem_t_max : (scaled < elem_t_min ? elem_t_min : scaled);
-#endif
-
-  return scaled;
-}
-#endif
-
-elem_t gemmini_t::acc_scale(acc_t value, acc_scale_t scale) {
-  acc_t scaled = ACC_SCALE(value, scale);
-
-#ifndef ELEM_T_IS_FLOAT
-  // Saturate and cast element
-  const auto elem_t_max = std::numeric_limits<elem_t>::max();
-  const auto elem_t_min = std::numeric_limits<elem_t>::min();
-  scaled = scaled > elem_t_max ? elem_t_max : (scaled < elem_t_min ? elem_t_min : scaled);
-#endif
+  if constexpr (!Tr::is_float) {
+    // Saturate and cast element
+    const auto elem_t_max = std::numeric_limits<elem_t>::max();
+    const auto elem_t_min = std::numeric_limits<elem_t>::min();
+    scaled = scaled > elem_t_max ? elem_t_max : (scaled < elem_t_min ? elem_t_min : scaled);
+  }
 
   return scaled;
 }
 
-elem_t gemmini_t::sys_shift(acc_t value, unsigned int shift) {
-  acc_t shifted = ROUNDING_RIGHT_SHIFT(value, shift);
+template <class Tr>
+auto gemmini_t<Tr>::mvin_scale_acc(acc_t value, scale_acc_t scale) -> acc_t {
+  acc_t scaled = Tr::mvin_scale_acc(value, scale);
 
-#ifndef ELEM_T_IS_FLOAT
-  // Saturate and cast element
-  const auto elem_t_max = std::numeric_limits<elem_t>::max();
-  const auto elem_t_min = std::numeric_limits<elem_t>::min();
-  shifted = shifted > elem_t_max ? elem_t_max : (shifted < elem_t_min ? elem_t_min : shifted);
-#endif
+  if constexpr (!Tr::is_float) {
+    // Saturate and cast element
+    const auto elem_t_max = std::numeric_limits<acc_t>::max();
+    const auto elem_t_min = std::numeric_limits<acc_t>::min();
+    scaled = scaled > elem_t_max ? elem_t_max : (scaled < elem_t_min ? elem_t_min : scaled);
+  }
+
+  return scaled;
+}
+
+template <class Tr>
+auto gemmini_t<Tr>::acc_scale(acc_t value, acc_scale_t scale) -> elem_t {
+  acc_t scaled = Tr::acc_scale(value, scale);
+
+  if constexpr (!Tr::is_float) {
+    // Saturate and cast element
+    const auto elem_t_max = std::numeric_limits<elem_t>::max();
+    const auto elem_t_min = std::numeric_limits<elem_t>::min();
+    scaled = scaled > elem_t_max ? elem_t_max : (scaled < elem_t_min ? elem_t_min : scaled);
+  }
+
+  return scaled;
+}
+
+template <class Tr>
+auto gemmini_t<Tr>::sys_shift(acc_t value, unsigned int shift) -> elem_t {
+  acc_t shifted = Tr::shift(value, shift);
+
+  if constexpr (!Tr::is_float) {
+    // Saturate and cast element
+    const auto elem_t_max = std::numeric_limits<elem_t>::max();
+    const auto elem_t_min = std::numeric_limits<elem_t>::min();
+    shifted = shifted > elem_t_max ? elem_t_max : (shifted < elem_t_min ? elem_t_min : shifted);
+  }
 
   return shifted;
 }
 
-#ifdef ELEM_T_IS_FLOAT
-#ifdef GEMMINI_BF16
-elem_t gemmini_t::elem_t_bits_to_elem_t(elem_t_bits x) {
-  return bf16_bits_to_f32(x);
-}
-
-elem_t_bits gemmini_t::elem_t_to_elem_t_bits(elem_t x) {
-  return f32_to_bf16_bits(x);
-}
-#else
-elem_t gemmini_t::elem_t_bits_to_elem_t(elem_t_bits x) {
+template <class Tr>
+auto gemmini_t<Tr>::elem_t_bits_to_elem_t(elem_t_bits x) -> elem_t {
+  if constexpr (Tr::bf16) return bf16_bits_to_f32(x);
   union {
     elem_t_bits b;
     elem_t f;
@@ -3187,7 +3246,9 @@ elem_t gemmini_t::elem_t_bits_to_elem_t(elem_t_bits x) {
   return un.f;
 }
 
-elem_t_bits gemmini_t::elem_t_to_elem_t_bits(elem_t x) {
+template <class Tr>
+auto gemmini_t<Tr>::elem_t_to_elem_t_bits(elem_t x) -> elem_t_bits {
+  if constexpr (Tr::bf16) return f32_to_bf16_bits(x);
   union {
     elem_t_bits b;
     elem_t f;
@@ -3196,9 +3257,9 @@ elem_t_bits gemmini_t::elem_t_to_elem_t_bits(elem_t x) {
   un.f = x;
   return un.b;
 }
-#endif
 
-acc_t gemmini_t::acc_t_bits_to_acc_t(acc_t_bits x) {
+template <class Tr>
+auto gemmini_t<Tr>::acc_t_bits_to_acc_t(acc_t_bits x) -> acc_t {
   union {
     acc_t_bits b;
     acc_t f;
@@ -3208,7 +3269,8 @@ acc_t gemmini_t::acc_t_bits_to_acc_t(acc_t_bits x) {
   return un.f;
 }
 
-acc_t_bits gemmini_t::acc_t_to_acc_t_bits(acc_t x) {
+template <class Tr>
+auto gemmini_t<Tr>::acc_t_to_acc_t_bits(acc_t x) -> acc_t_bits {
   union {
     acc_t_bits b;
     acc_t f;
@@ -3217,9 +3279,9 @@ acc_t_bits gemmini_t::acc_t_to_acc_t_bits(acc_t x) {
   un.f = x;
   return un.b;
 }
-#endif
 
-void gemmini_t::counter_increment(unsigned int counter_id) {
+template <class Tr>
+void gemmini_t<Tr>::counter_increment(unsigned int counter_id) {
   for (size_t i = 0; i < NUM_COUNTERS; i++) {
     if (gemmini_state.counter_config[i] == counter_id) {
       gemmini_state.counter_val[i]++;
@@ -3227,7 +3289,8 @@ void gemmini_t::counter_increment(unsigned int counter_id) {
     }
   }
 }
-void gemmini_t::counter_increment_random() {
+template <class Tr>
+void gemmini_t<Tr>::counter_increment_random() {
   // So basically, once any Gemmini command is executed, the counter will increments every time a Gemmini command got called
   // until we hit a counter reset
   for (size_t i = 0; i < NUM_COUNTERS; i++) {
@@ -3238,8 +3301,9 @@ void gemmini_t::counter_increment_random() {
   }
 }
 
+template <class Tr>
 static reg_t gemmini_custom(processor_t* p, insn_t insn, reg_t pc) {
-  gemmini_t* gemmini = static_cast<gemmini_t*>(p->get_extension("gemmini"));
+  gemmini_t<Tr>* gemmini = static_cast<gemmini_t<Tr>*>(p->get_extension("gemmini"));
   rocc_insn_union_t u;
   state_t* state = p->get_state();
   gemmini->set_processor(p);
@@ -3254,15 +3318,17 @@ static reg_t gemmini_custom(processor_t* p, insn_t insn, reg_t pc) {
   return pc+4;
 }
 
-std::vector<insn_desc_t> gemmini_t::get_instructions(const processor_t &p)
+template <class Tr>
+std::vector<insn_desc_t> gemmini_t<Tr>::get_instructions(const processor_t &p)
 {
   std::vector<insn_desc_t> insns;
-  push_custom_insn(insns, ROCC_OPCODE3, ROCC_OPCODE_MASK, ILLEGAL_INSN_FUNC, gemmini_custom);
+  push_custom_insn(insns, ROCC_OPCODE3, ROCC_OPCODE_MASK, ILLEGAL_INSN_FUNC, gemmini_custom<Tr>);
   perf.on_register(p, insns);   // perf / both: fence + rdcycle see modelled time; CPU-store tracing from here
   return insns;
 }
 
-std::vector<disasm_insn_t*> gemmini_t::get_disasms(const processor_t *p)
+template <class Tr>
+std::vector<disasm_insn_t*> gemmini_t<Tr>::get_disasms(const processor_t *p)
 {
   std::vector<disasm_insn_t*> insns;
   return insns;

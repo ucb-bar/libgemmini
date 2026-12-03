@@ -9,17 +9,20 @@
 #include <utility>
 #include <vector>
 
-#ifndef GEMMINI_CONFIG_DIR
-#define GEMMINI_CONFIG_DIR "configs"
-#endif
+// Hardware parameters from GEMMINI_PARAMS=<path>.yaml; without a file, every format and feature is on
+enum mx_format_bit : unsigned { F_FP4 = 1, F_E3M2 = 2, F_E2M3 = 4, F_E4M3 = 8, F_E5M2 = 16 };
+static const char *const mx_format_names[] = {"fp4", "e3m2", "e2m3", "e4m3", "e5m2"};
 
-// One RTL config, GEMMINI_CONFIG=<name> (configs/<name>.yaml) or <path>.yaml; default MxGemminiRocketConfig
 struct gemmini_config_t {
-  std::string name = "MxGemminiRocketConfig";
-  int dim = 0;                                         // 0: the extension's
-  bool fp8 = true, fp4 = true, fp6 = true, lut = true, vpu = true;
+  std::string path;                                    // the YAML file, empty for the defaults
+  int dim = 16;
+  bool bf16 = false;                                   // type: bf16 (non-MX BF16 baseline) or mx
+  unsigned formats = F_FP4 | F_E3M2 | F_E2M3 | F_E4M3 | F_E5M2;
+  bool lut = true, vpu = true, asym = true;            // asym: act and weight significand widths may differ
   std::vector<std::array<int, 4>> precision;           // per mesh row {prod exp, frac, acc exp, frac}; empty: default
   std::vector<std::pair<std::string, double>> perf;    // perf_config.h parameters
+
+  std::string where() const { return path.empty() ? "the default parameters" : path; }
 
   static const gemmini_config_t &get() {
     static const gemmini_config_t c = from_env();
@@ -44,19 +47,17 @@ struct gemmini_config_t {
 
   static gemmini_config_t from_env() {
     gemmini_config_t c;
-    const char *e = getenv("GEMMINI_CONFIG");
+    const char *e = getenv("GEMMINI_PARAMS");
     if (!e || !*e) return c;
-    const std::string v(e);
-    const bool is_path = v.find('/') != std::string::npos || v.find(".yaml") != std::string::npos;
-    const std::string path = is_path ? v : std::string(GEMMINI_CONFIG_DIR) + "/" + v + ".yaml";
+    const std::string path(e);
     std::ifstream in(path);
     int ln = 0;
     auto fail = [&](const std::string &m) {
-      fprintf(stderr, "gemmini: GEMMINI_CONFIG %s:%d: %s\n", path.c_str(), ln, m.c_str());
+      fprintf(stderr, "gemmini: GEMMINI_PARAMS %s:%d: %s\n", path.c_str(), ln, m.c_str());
       exit(1);
     };
     if (!in) fail("cannot open");
-    c.name = path.substr(path.rfind('/') + 1, path.rfind(".yaml") - path.rfind('/') - 1);
+    c.path = path;
 
     std::string line, sec;
     while (std::getline(in, line)) {
@@ -70,14 +71,24 @@ struct gemmini_config_t {
         sec = trim(s.substr(0, colon));
         const std::string val = trim(s.substr(colon + 1));
         if (sec == "dim") c.dim = atoi(val.c_str());
-        else if (sec == "features") {
-          if (val.size() < 2 || val.front() != '[' || val.back() != ']') fail("features: [fp8, fp4, fp6, lut, vpu]");
-          c.fp8 = c.fp4 = c.fp6 = c.lut = c.vpu = false;
+        else if (sec == "type") {
+          if (val != "mx" && val != "bf16") fail("type: mx or bf16");
+          c.bf16 = val == "bf16";
+        }
+        else if (sec == "formats" || sec == "features") {
+          if (val.size() < 2 || val.front() != '[' || val.back() != ']') fail(sec + ": expected [a, b, ...]");
+          if (sec == "formats") c.formats = 0; else c.lut = c.vpu = c.asym = false;
           for (const std::string &t : split(val.substr(1, val.size() - 2), ',')) {
-            bool *b = t == "fp8" ? &c.fp8 : t == "fp4" ? &c.fp4 : t == "fp6" ? &c.fp6 : t == "lut" ? &c.lut :
-                      t == "vpu" ? &c.vpu : nullptr;
-            if (!b) fail("unknown feature '" + t + "' (fp8 fp4 fp6 lut vpu)");
-            *b = true;
+            if (sec == "formats") {
+              int i = 0;
+              while (i < 5 && t != mx_format_names[i]) i++;
+              if (i == 5) fail("unknown format '" + t + "' (fp4 e3m2 e2m3 e4m3 e5m2)");
+              c.formats |= 1u << i;
+            } else {
+              bool *b = t == "lut" ? &c.lut : t == "vpu" ? &c.vpu : t == "asym" ? &c.asym : nullptr;
+              if (!b) fail("unknown feature '" + t + "' (lut vpu asym)");
+              *b = true;
+            }
           }
         } else if (sec != "mesh_precision" && sec != "perf") fail("unknown key '" + sec + "'");
       } else if (sec == "mesh_precision") {
@@ -103,9 +114,10 @@ struct gemmini_config_t {
         c.perf.emplace_back(trim(s.substr(0, colon)), atof(s.substr(colon + 1).c_str()));
       } else fail("unexpected indented line");
     }
+    if (c.dim < 8 || c.dim > 64 || (c.dim & (c.dim - 1))) { ln = 0; fail("dim: a power of 2 from 8 to 64"); }
     for (size_t r = 0; r < c.precision.size(); r++)
       if (c.precision[r][0] < 0) { ln = 0; fail("mesh_precision: row " + std::to_string(r) + " missing"); }
-    if (!c.precision.empty() && c.dim && (int)c.precision.size() != c.dim) {
+    if (!c.precision.empty() && (int)c.precision.size() != c.dim) {
       ln = 0; fail("mesh_precision covers " + std::to_string(c.precision.size()) + " rows, dim is " + std::to_string(c.dim));
     }
     return c;

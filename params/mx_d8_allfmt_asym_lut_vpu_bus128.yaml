@@ -1,6 +1,7 @@
-# MxDim8AllAsymGemminiRocketConfig (mx.mxDim8AllAsym, 128-bit system bus)
 dim: 8
-features: [fp8, fp4, fp6, lut, vpu]
+type: mx
+formats: [fp4, e3m2, e2m3, e4m3, e5m2]
+features: [asym, lut, vpu]
 mesh_precision:                # per mesh row: product / accumulator float eXmY
   - {rows: 0-7,   prod: e4m3, acc: e8m7}
 perf:                          # config/perf_config.h parameters

@@ -1,7 +1,7 @@
 #ifndef GPERF_MEASURED_H
 #define GPERF_MEASURED_H
 
-// Timing-model latencies measured on MxGemminiRocketConfig RTL simulations (VCS waveforms and commit traces), and
+// Timing-model latencies measured on RTL simulations of the default 16x16 MX hardware (VCS waveforms and commit traces), and
 // the model options. X(section, name, default, meaning); all in cycles unless stated.
 #define GPERF_MEASURED(X) \
   /* host core */ \

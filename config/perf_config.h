@@ -1,8 +1,8 @@
 #ifndef GPERF_CONFIG_H
 #define GPERF_CONFIG_H
 
-// Timing-model hardware configuration (defaults: MxGemminiRocketConfig); measured latencies are in perf_measured.h.
-// Adjusted by DIM and the GEMMINI_CONFIG file, then GEMMINI_PERF_SET="sec.name=v,..."; [auto] = 0 is derived from DIM.
+// Timing-model hardware parameters; measured latencies are in perf_measured.h.
+// Adjusted by DIM and the GEMMINI_PARAMS file, then GEMMINI_PERF_SET="sec.name=v,..."; [auto] = 0 is derived from DIM.
 
 #include <cstdio>
 #include <string>
@@ -10,11 +10,7 @@
 
 #include "perf_measured.h"
 
-#ifdef GEMMINI_DIM
-#define GPERF_DEFAULT_DIM GEMMINI_DIM
-#else
 #define GPERF_DEFAULT_DIM 16
-#endif
 
 // X(section, name, default, meaning)
 #define GPERF_CONFIG(X) \
@@ -88,10 +84,10 @@ struct config_t {
 #define GPERF_FIELD(sec, name, def, doc) double sec##_##name = def;
   GPERF_PARAMS(GPERF_FIELD)
 #undef GPERF_FIELD
-  std::string name = "default";       // config name
+  std::string name = "default";       // GEMMINI_PARAMS file
   std::vector<std::string> derived;   // [auto] parameters finalize() filled in
 
-  static config_t from_env();          // GEMMINI_CONFIG, GEMMINI_PERF_SET, GEMMINI_PERF_DUMP_CONFIG
+  static config_t from_env();          // GEMMINI_PARAMS, GEMMINI_PERF_SET, GEMMINI_PERF_DUMP_CONFIG
   bool set(const std::string &dotted_name, double value);
   void finalize();
   void dump(FILE *f) const;

@@ -10,9 +10,6 @@
 #include "gemmini_config.h"
 #include "gemmini_perf.h"
 
-typedef acc_t output_t; // Systolic array output datatype (coming down from PEs, moving into accumulator)
-static const uint32_t sp_matrices = (BANK_NUM * BANK_ROWS) / DIM; // Size the scratchpad to fit sp_matrices matrices
-static const uint32_t accum_rows = ACC_ROWS; // Number of systolic array rows in the accumulator
 static const uint64_t addr_len = ADDR_LEN; // Number of bits used to address the scratchpad/accumulator
 #define LOAD_STATES 3
 
@@ -27,12 +24,21 @@ static const uint64_t addr_len = ADDR_LEN; // Number of bits used to address the
 #define MAKECUSTOMFN(opcode) custom ## opcode
 #define CUSTOMFN(opcode) MAKECUSTOMFN(opcode)
 
-struct gemmini_state_t
+struct gemmini_enums_t
 {
   enum Dataflow {OS, WS};
   enum Activation {NONE, RELU, LAYERNORM, IGELU, SOFTMAX};
   enum NormCmd {RESET, SUM, MEAN, VARIANCE, INV_STDDEV, MAX, SUM_EXP, INV_SUM_EXP};
-  void reset();
+};
+
+// Tr: element / accumulator types (int8_types, bf16_types in gemmini_params.h)
+template <class Tr>
+struct gemmini_arch_state : gemmini_enums_t
+{
+  typedef typename Tr::elem_t elem_t;
+  typedef typename Tr::acc_t acc_t;
+  typedef typename Tr::scale_t scale_t;
+  void reset(int dim, int sp_rows, int acc_rows);
 
   // 32-bit gemmini address space
   uint32_t output_sp_addr;
@@ -49,9 +55,7 @@ struct gemmini_state_t
   reg_t store_stride;
   uint16_t load_block_strides[LOAD_STATES];
   bool load_shrunks[LOAD_STATES];
-#if defined(HAS_MVIN_SCALE) || defined(HAS_MVIN_ACC_SCALE)
   scale_t load_scales[LOAD_STATES];
-#endif
   uint8_t pixels_per_rows[LOAD_STATES];
   acc_scale_t acc_shift;
   acc_scale_t sys_acc_shift;
@@ -176,9 +180,22 @@ struct gemmini_state_t
   std::vector<uint8_t> mx_lut_c;
 };
 
+template <class Tr>
 class gemmini_t : public extension_t
 {
 public:
+  typedef typename Tr::elem_t elem_t;
+  typedef typename Tr::elem_t_bits elem_t_bits;
+  typedef typename Tr::elem_dram_t elem_dram_t;
+  typedef typename Tr::acc_t acc_t;
+  typedef typename Tr::acc_t_bits acc_t_bits;
+  typedef typename Tr::scale_t scale_t;
+  typedef typename Tr::scale_t_bits scale_t_bits;
+  typedef typename Tr::scale_acc_t scale_acc_t;
+  typedef acc_t output_t;   // Systolic array output datatype (coming down from PEs, moving into accumulator)
+  typedef gemmini_arch_state<Tr> gemmini_state_t;
+  static constexpr elem_t elem_t_max = Tr::elem_t_max, elem_t_min = Tr::elem_t_min;
+
   gemmini_t() : cause(0), aux(0), debug(false) {}
   const char* name() const override { return "gemmini"; }
 
@@ -241,29 +258,33 @@ private:
   gemmini_state_t gemmini_state;
   gemmini_perf_t perf;   // timing model (gemmini_perf.h); mode from $GEMMINI_MODE
   gemmini_config_t cfg;
-  int mesh_prod[DIM][2], mesh_acc[DIM][2];   // per mesh row {exp, frac}
-  void require(bool feature, const char *what);
+  // mesh and memory geometry, from the config
+  int dim = 0;                    // mesh rows = cols
+  int sp_rows = 0;                // scratchpad rows (power of 2)
+  int acc_rows = 0;               // accumulator rows
+  int max_block_len = 0;          // DIM-wide blocks per spad mvin: MAX_BYTES / spad row bytes
+  int max_block_len_acc = 0;      // per acc mvin: MAX_BYTES / acc row bytes
+  int vpu_lanes = 0;              // BF16 lanes per spad row
+  unsigned spad_ra_f = 14;          // VPU / requant spad row-address field width (RTL VpuCmd.fieldW)
+  std::vector<std::array<int, 2>> mesh_prod, mesh_acc;   // per mesh row {exp, frac}
+  void require(bool feature, const std::string &what);
+  void require_format(unsigned f);
   void require_formats();
   reg_t cause;
   reg_t aux;
   processor_t* p;
 
   bool debug;
-  elem_t apply_activation(elem_t value, enum gemmini_state_t::Activation act);
+  elem_t apply_activation(elem_t value, enum gemmini_enums_t::Activation act);
   elem_t apply_activation_sys(elem_t value);
   elem_t apply_activation_acc(elem_t value);
   acc_t apply_pre_activation_acc(acc_t value);
-  bool apply_norm(const acc_t * x, size_t len, enum gemmini_state_t::NormCmd cmd);
+  bool apply_norm(const acc_t * x, size_t len, enum gemmini_enums_t::NormCmd cmd);
 
-  enum gemmini_state_t::NormCmd non_terminating_norm_cmd(enum gemmini_state_t::NormCmd cmd);
+  enum gemmini_enums_t::NormCmd non_terminating_norm_cmd(enum gemmini_enums_t::NormCmd cmd);
 
-#ifdef HAS_MVIN_SCALE
   elem_t mvin_scale(elem_t value, scale_t scale);
-#endif
-
-#ifdef HAS_MVIN_ACC_SCALE
   acc_t mvin_scale_acc(acc_t value, scale_acc_t scale);
-#endif
 
   elem_t acc_scale(acc_t value, acc_scale_t acc);
   elem_t sys_shift(output_t value, unsigned int shift);
@@ -279,17 +300,13 @@ private:
   template <class T>
   void write_to_dram(reg_t addr, T data);
 
-#ifdef ELEM_T_IS_FLOAT
   elem_t elem_t_bits_to_elem_t(elem_t_bits x);
   elem_t_bits elem_t_to_elem_t_bits(elem_t x);
   acc_t acc_t_bits_to_acc_t(acc_t_bits x);
   acc_t_bits acc_t_to_acc_t_bits(acc_t x);
-#endif
 
-#if defined(HAS_MVIN_SCALE) || defined(HAS_MVIN_ACC_SCALE)
   scale_t_bits scale_t_to_scale_t_bits(scale_t scale);
   scale_t scale_t_bits_to_scale_t(scale_t_bits bits);
-#endif
 
   acc_scale_t_bits acc_scale_t_to_acc_scale_t_bits(acc_scale_t scale);
   acc_scale_t acc_scale_t_bits_to_acc_scale_t(acc_scale_t_bits bits);
