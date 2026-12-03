@@ -35,6 +35,9 @@ make && make install
 GEMMINI_PARAMS=params/mx_d16_e4m3x2_lut_vpu_bus128.yaml GEMMINI_MODE=both spike --extension=mxgemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
 ```
 
+
+*The last commit before the MxGemmini release is `5b1254a`.*
+
 Gemmini Spike ISA Functional Model Extensions
 =============================================
 
