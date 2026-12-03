@@ -8,7 +8,7 @@ libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructi
 | Key | Values |
 |---|---|
 | `formats` | `fp4` `e3m2` `e2m3` `e4m3` `e5m2` (or `act_formats` / `wgt_formats` per operand) |
-| `quad` | `act` `wgt`: operands whose E4M3 / E2M3 can run 2 per lane through the LUT |
+| `dual_throughput` | formats that can run 2 per lane through the LUT, e.g. `[e3m2, e4m3]` (or `act_` / `wgt_dual_throughput`); FP4 always does |
 | `features` | `lut` (QuantLut), `vpu` (VPU, `SPAD_REQUANT`), `asym` (act and weight widths may differ) |
 | `mesh_precision` | per mesh row product / accumulator float, e.g. `{rows: 0-7, prod: e4m3, acc: e4m4}` |
 | `perf` | timing parameters from `config/perf_config.h` |
@@ -21,19 +21,19 @@ libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructi
 - Timing: `fence` and `rdcycle` see modelled cycles.
 - Overrides: `GEMMINI_PERF_SET="mem.dram_latency=30"` changes a timing parameter, `GEMMINI_PERF_DUMP_CONFIG=1` prints them.
 
-**Examples** (`params/`, named by their parameters)
+**Examples** (`params/`, named by their parameters; `x2` = dual throughput)
 
 | File | Hardware |
 |---|---|
-| `mx_d16_fp4_e3m2_e4m3_lut_vpu.yaml` | 16×16, FP4 + E3M2 + E4M3, QuantLut, VPU |
-| `mx_d16_e4m3_quad_lut_vpu_bus128.yaml` | 16×16, E4M3 single and quad, 128-bit bus |
-| `mx_d16_allfmt_asym_quad_lut_vpu_bus128.yaml` | 16×16, all formats, every PE mode |
-| `mx_d32_fp4_e3m2_e4m3_asym_wquad_lut_vpu_bf16pe_acc2_if128.yaml` | 32×32, quad weights, BF16 PEs |
+| `mx_d16_fp4_e3m2x2_e4m3_lut_vpu.yaml` | 16×16, FP4 + E3M2 (dual throughput) + E4M3, QuantLut, VPU |
+| `mx_d16_e4m3x2_lut_vpu_bus128.yaml` | 16×16, E4M3 at single or dual throughput, 128-bit bus |
+| `mx_d16_allfmtx2_asym_lut_vpu_bus128.yaml` | 16×16, all formats, every PE mode |
+| `mx_d32_fp4_e3m2x2_e4m3_wgt-e4m3x2_asym_lut_vpu_bf16pe_acc2_if128.yaml` | 32×32, dual-throughput E4M3 weights only, BF16 PEs |
 | `bf16_d16.yaml` | 16×16 BF16 baseline, no MX |
 
 ```shell
 make && make install
-GEMMINI_PARAMS=params/mx_d16_e4m3_quad_lut_vpu_bus128.yaml GEMMINI_MODE=both spike --extension=mxgemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
+GEMMINI_PARAMS=params/mx_d16_e4m3x2_lut_vpu_bus128.yaml GEMMINI_MODE=both spike --extension=mxgemmini ../gemmini-rocc-tests/build_rocc/mx/matmul_tiled_fp8_64x64-baremetal
 ```
 
 Gemmini Spike ISA Functional Model Extensions

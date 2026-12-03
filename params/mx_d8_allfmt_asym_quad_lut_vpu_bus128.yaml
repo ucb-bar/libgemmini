@@ -1,9 +1,0 @@
-dim: 8
-type: mx
-formats: [fp4, e3m2, e2m3, e4m3, e5m2]
-quad: [act, wgt]
-features: [asym, lut, vpu]
-mesh_precision:                # per mesh row: product / accumulator float eXmY
-  - {rows: 0-7,   prod: e4m3, acc: e8m7}
-perf:                          # config/perf_config.h parameters
-  mem.bus_bytes: 16

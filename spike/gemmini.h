@@ -47,7 +47,7 @@ struct gemmini_arch_state : gemmini_enums_t
   uint16_t output_cols, output_rows;
   Dataflow mode;
   Activation sys_act;
-  Activation acc_act;
+  Activation acc_act = NONE;   // set by config_mvout; reset() leaves it
   reg_t sys_shift;
   acc_t igelu_qb, igelu_qc;
   acc_t qln2, qln2_inv;
@@ -88,7 +88,7 @@ struct gemmini_arch_state : gemmini_enums_t
   uint64_t loop_conv_ws_input, loop_conv_ws_weights, loop_conv_ws_output, loop_conv_ws_bias;
 
   // Normalization statistics
-  uint8_t norm_stat_id;
+  uint8_t norm_stat_id = 0;   // set by config_norm; reset() leaves it
   acc_t norm_sum[NORM_STAT_IDS];
   acc_t norm_running_max[NORM_STAT_IDS];
   acc_t norm_max[NORM_STAT_IDS];

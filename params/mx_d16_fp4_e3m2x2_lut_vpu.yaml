@@ -1,7 +1,7 @@
 dim: 16
 type: mx
-formats: [e3m2]
-quad: []
+formats: [fp4, e3m2]
+dual_throughput: [e3m2]
 features: [lut, vpu]
 mesh_precision:                # per mesh row: product / accumulator float eXmY
   - {rows: 0-7,   prod: e4m3, acc: e4m4}
