@@ -109,6 +109,7 @@ void gemmini_arch_state<Tr>::reset(int dim, int sp_rows, int acc_rows)
   mx_use_lut = 0;
   mx_lut_en = 0;   // set by MX_LOAD_LUT, cleared by MX_LUT_DISABLE
   mx_lut_a_loaded = 0; mx_lut_b_loaded = 0;   // per-operand quad flags
+  mx_fp8_altfmt = mx_wgt_altfmt = 0;
   mx_scale_dram = 0;
   mx_tiles_I = mx_tiles_J = mx_tiles_K = 0;
   mx_scale_act_sel = mx_scale_wgt_sel = 0;
