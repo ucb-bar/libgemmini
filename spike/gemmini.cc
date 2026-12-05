@@ -1,6 +1,6 @@
 #include "gemmini.h"
 #include "mx_fp_math.h"
-#include "../../gemmini-rocc-tests/include/vpu_ref.h"   // bit-exact VPU reference (shared with the tests)
+#include "../../gemmini-rocc-tests/mx/include/vpu_ref.h"   // bit-exact VPU reference (shared with the tests)
 #include <riscv/mmu.h>
 #include <riscv/trap.h>
 #include <stdexcept>
