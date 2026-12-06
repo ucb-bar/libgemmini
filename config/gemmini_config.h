@@ -16,6 +16,8 @@ static const char *const mx_format_names[] = {"fp4", "e3m2", "e2m3", "e4m3", "e5
 struct gemmini_config_t {
   std::string path;                                    // the YAML file, empty for the defaults
   int dim = 16;
+  // memories (0: the model's defaults); rows follow from DIM as in the Chisel config; lut_codebooks: for software
+  int spad_kib = 0, spad_banks = 0, acc_kib = 0, acc_banks = 0, lut_codebooks = 0;
   bool bf16 = false;                                   // type: bf16 (non-MX BF16 baseline) or mx
   unsigned formats[2] = {31, 31};                      // MX formats of the activation / weight operand
   unsigned dual[2] = {31, 31};                         // formats that can run 2 per lane via the LUT, act / weight
@@ -79,6 +81,11 @@ struct gemmini_config_t {
         sec = trim(s.substr(0, colon));
         const std::string val = trim(s.substr(colon + 1));
         if (sec == "dim") c.dim = atoi(val.c_str());
+        else if (int *m = sec == "spad_kib" ? &c.spad_kib : sec == "spad_banks" ? &c.spad_banks : sec == "acc_kib" ?
+                 &c.acc_kib : sec == "acc_banks" ? &c.acc_banks : sec == "lut_codebooks" ? &c.lut_codebooks : nullptr) {
+          *m = atoi(val.c_str());
+          if (*m <= 0) fail(sec + ": a positive integer");
+        }
         else if (sec == "type") {
           if (val != "mx" && val != "bf16") fail("type: mx or bf16");
           c.bf16 = val == "bf16";

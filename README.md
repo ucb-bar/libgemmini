@@ -11,6 +11,8 @@ libgemmini models MxGemmini in Spike: bit-exact MX matrix, LUT and VPU instructi
 | `dual_throughput` | formats that can run 2 per lane through the LUT projections, e.g. `[e3m2, e4m3]` (or `act_` / `wgt_dual_throughput`); FP4 always does |
 | `features` | `lut` (LUT projection), `vpu` (VPU, `SPAD_REQUANT`), `asym` (act and weight widths may differ) |
 | `mesh_precision` | per mesh row product / accumulator float, e.g. `{rows: 0-7, prod: e4m3, acc: e4m4}` |
+| `spad_kib` `acc_kib` | scratchpad / accumulator capacity, in `spad_banks` / `acc_banks` banks; rows follow from `dim` |
+| `lut_codebooks` | LUT weight codebooks, for software built for this hardware |
 | `perf` | timing parameters from `config/perf_config.h` |
 
 

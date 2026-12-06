@@ -1,5 +1,9 @@
 dim: 16
 type: mx
+spad_kib: 256                  # scratchpad capacity, in spad_banks banks
+spad_banks: 4
+acc_kib: 64                    # accumulator capacity
+lut_codebooks: 64              # QuantLut weight codebooks
 formats: [fp4, e3m2]
 dual_throughput: [e3m2]
 features: [lut, vpu]

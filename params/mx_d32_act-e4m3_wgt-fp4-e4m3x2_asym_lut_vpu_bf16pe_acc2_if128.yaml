@@ -1,5 +1,10 @@
 dim: 32
 type: mx
+spad_kib: 256                  # scratchpad capacity, in spad_banks banks
+spad_banks: 4
+acc_kib: 64                    # accumulator capacity
+acc_banks: 2
+lut_codebooks: 256             # QuantLut weight codebooks
 act_formats: [e4m3]
 wgt_formats: [fp4, e4m3]
 act_dual_throughput: []
@@ -8,5 +13,4 @@ features: [asym, lut, vpu]
 mesh_precision:                # per mesh row: product / accumulator float eXmY
   - {rows: 0-31,  prod: e8m7, acc: e8m7}
 perf:                          # config/perf_config.h parameters
-  acc.banks: 2
   dma.max_in_flight: 128
