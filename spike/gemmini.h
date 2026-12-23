@@ -232,7 +232,6 @@ public:
   uint8_t mx_scale_rd(bool wgt, size_t off);                    // a matmul's read of one scale byte (checked)
   void vpu_exec(reg_t rs1, reg_t rs2);
   void spad_requant(reg_t rs1, reg_t rs2);
-  void mx_read_smem(reg_t rs1, reg_t rs2);
   void mx_load_lut(reg_t rs1, reg_t rs2);
   void mx_loop_ws_spad(reg_t rs1, reg_t rs2);
   bool mx_mvout_acc(reg_t dram_addr, uint32_t row, size_t rows, size_t cols);

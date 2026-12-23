@@ -33,7 +33,6 @@ static constexpr unsigned loop_ws_config_spad_AB_funct  = 24;
 static constexpr unsigned loop_ws_config_spad_C_funct   = 25;
 static constexpr unsigned mxquant_config_mvout_funct    = 26;
 static constexpr unsigned mx_load_scales_funct          = 27;
-static constexpr unsigned mx_read_smem_funct            = 28;
 static constexpr unsigned mx_load_lut_funct             = 29;
 static constexpr unsigned mx_lut_disable_funct          = 30;
 static constexpr unsigned loop_ws_config_scales_funct   = 31;

@@ -131,7 +131,7 @@ bool moves_or_computes_data(unsigned f) {
     case mvin_funct: case mvin2_funct: case mvin3_funct: case mvout_funct:
     case preload_funct: case compute_preloaded_funct: case compute_accumulated_funct:
     case loop_ws_funct: case loop_conv_ws_funct:
-    case mx_load_scales_funct: case mx_read_smem_funct: case mx_load_lut_funct:
+    case mx_load_scales_funct: case mx_load_lut_funct:
     case vpu_exec_funct: case spad_requant_funct:
       return true;
     default:
