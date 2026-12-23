@@ -1506,19 +1506,6 @@ uint8_t gemmini_t<Tr>::mx_scale_rd(bool wgt, size_t off) {
   return off < m.size() ? m[off] : 0x7f;
 }
 
-template <class Tr>
-void gemmini_t<Tr>::mx_read_smem(reg_t rs1, reg_t rs2) {
-  const reg_t dram_addr = rs1;
-  const uint32_t smem_off_words = (uint32_t)(rs2 & 0xFFFFFFFFu);
-  const uint32_t num_words      = (uint32_t)((rs2 >> 32) & 0xFFFFFFFFu);
-  for (uint32_t i = 0; i < num_words; i++) {
-    if (smem_off_words + i >= gemmini_state.mx_smem.size()) break;
-    uint16_t v = gemmini_state.mx_smem[smem_off_words + i];
-    p->get_mmu()->store<uint8_t>(dram_addr + i*2,     v & 0xFF);
-    p->get_mmu()->store<uint8_t>(dram_addr + i*2 + 1, (v >> 8) & 0xFF);
-  }
-}
-
 // Load num_luts 16-entry codebooks from DRAM; rs1 = addr, rs2 = entry bits[39:34] | sel[33:32] (0=B, 1=A, 2=C) | num_luts
 template <class Tr>
 void gemmini_t<Tr>::mx_load_lut(reg_t rs1, reg_t rs2) {
@@ -2947,8 +2934,6 @@ reg_t gemmini_t<Tr>::CUSTOMFN(XCUSTOM_ACC)(rocc_insn_t insn, reg_t xs1, reg_t xs
     mxquant_config_mvout(xs1, xs2);
   } else if (insn.funct == mx_load_scales_funct) {
     mx_load_scales(xs1, xs2);
-  } else if (insn.funct == mx_read_smem_funct) {
-    mx_read_smem(xs1, xs2);
   } else if (insn.funct == mx_load_lut_funct) {
     mx_load_lut(xs1, xs2);
   } else if (insn.funct == loop_ws_config_scales_funct) {
